@@ -501,7 +501,7 @@ def tf_rotate_batch(images, coords, has_doc, max_angle_deg=15.0, fill_value=0.0)
     return rotated_images, coords_out
 
 
-def tf_perspective_batch(images, coords, has_doc, intensity=0.05, fill_value=0.0):
+def tf_perspective_batch(images, coords, has_doc, intensity=0.05, fill_value=0.0, offsets=None):
     """
     Apply random perspective transform to a batch of images and coordinates.
 
@@ -524,7 +524,8 @@ def tf_perspective_batch(images, coords, has_doc, intensity=0.05, fill_value=0.0
     w = tf.cast(tf.shape(images)[2], tf.float32)
 
     # Random corner offsets [B, 4, 2] for 4 corners (in normalized coords)
-    offsets = tf.random.uniform([batch_size, 4, 2], -intensity, intensity)
+    if offsets is None:
+        offsets = tf.random.uniform([batch_size, 4, 2], -intensity, intensity)
 
     # Source corners (normalized [0,1])
     # Order: TL, TR, BR, BL
@@ -666,8 +667,78 @@ def tf_perspective_batch(images, coords, has_doc, intensity=0.05, fill_value=0.0
     return transformed_images, transformed_coords
 
 
+def tf_perspective_batch_fast(images, coords, has_doc, intensity=0.05, fill_value=0.0, offsets=None):
+    """
+    Same transform as tf_perspective_batch, without per-sample loops.
+
+    tf_perspective_batch solves two 8x8 systems per sample inside tf.map_fn (three sequential loops per
+    batch). The source quad is always the unit square, so the homography has a closed form (Heckbert):
+    here it is computed for the whole batch with plain arithmetic, and its inverse with the adjugate.
+
+    Arguments and return values are those of tf_perspective_batch.
+    """
+    batch_size = tf.shape(images)[0]
+    h = tf.cast(tf.shape(images)[1], tf.float32)
+    w = tf.cast(tf.shape(images)[2], tf.float32)
+
+    if offsets is None:
+        offsets = tf.random.uniform([batch_size, 4, 2], -intensity, intensity)
+    src = tf.constant([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=tf.float32)
+    dst = src[None] + offsets                                   # [B, 4, 2] normalized, TL TR BR BL
+
+    # Forward homography, unit square -> dst, in normalized coordinates.
+    x0, y0 = dst[:, 0, 0], dst[:, 0, 1]
+    x1, y1 = dst[:, 1, 0], dst[:, 1, 1]
+    x2, y2 = dst[:, 2, 0], dst[:, 2, 1]
+    x3, y3 = dst[:, 3, 0], dst[:, 3, 1]
+    dx1, dx2, sx = x1 - x2, x3 - x2, x0 - x1 + x2 - x3
+    dy1, dy2, sy = y1 - y2, y3 - y2, y0 - y1 + y2 - y3
+    den = dx1 * dy2 - dx2 * dy1
+    g = (sx * dy2 - dx2 * sy) / den
+    hh = (dx1 * sy - sx * dy1) / den
+    a = x1 - x0 + g * x1
+    b = x3 - x0 + hh * x3
+    c = x0
+    d = y1 - y0 + g * y1
+    e = y3 - y0 + hh * y3
+    f = y0
+
+    # Inverse (dst -> src) by adjugate, then moved to pixel coordinates: P = S * adj * S^-1, S = diag(w, h, 1).
+    # ImageProjectiveTransformV3 wants this inverse, normalized so that the last element is 1.
+    i00, i01, i02 = e - f * hh, c * hh - b, b * f - c * e
+    i10, i11, i12 = f * g - d, a - c * g, c * d - a * f
+    i20, i21, i22 = d * hh - e * g, b * g - a * hh, a * e - b * d
+    transforms = tf.stack([
+        i00, i01 * w / h, i02 * w,
+        i10 * h / w, i11, i12 * h,
+        i20 / w, i21 / h,
+    ], axis=1) / i22[:, None]
+
+    output_shape = tf.stack([tf.shape(images)[1], tf.shape(images)[2]])
+    transformed_images = tf.raw_ops.ImageProjectiveTransformV3(
+        images=images,
+        transforms=transforms,
+        output_shape=output_shape,
+        interpolation='BILINEAR',
+        fill_mode='CONSTANT',
+        fill_value=fill_value
+    )
+
+    # Document corners go through the forward homography; samples without a document keep their coords.
+    pts = tf.reshape(coords, [-1, 4, 2])
+    x, y = pts[:, :, 0], pts[:, :, 1]
+    denom = g[:, None] * x + hh[:, None] * y + 1.0
+    x_new = (a[:, None] * x + b[:, None] * y + c[:, None]) / denom
+    y_new = (d[:, None] * x + e[:, None] * y + f[:, None]) / denom
+    moved = tf.reshape(tf.stack([x_new, y_new], axis=-1), [-1, 8])
+    transformed_coords = tf.where(tf.reshape(has_doc, [-1, 1]) > 0.5, moved, coords)
+
+    return transformed_images, tf.clip_by_value(transformed_coords, 0.0, 1.0)
+
+
 def tf_augment_batch(images, coords, has_doc, img_size=224, is_outlier=None, image_norm: str = "imagenet",
-                     rotation_range: float = 0.0, perspective_intensity: float = 0.0):
+                     rotation_range: float = 0.0, perspective_intensity: float = 0.0,
+                     fast_perspective: bool = False):
     """
     Apply augmentation to a batch using TensorFlow ops (runs on GPU).
 
@@ -683,6 +754,7 @@ def tf_augment_batch(images, coords, has_doc, img_size=224, is_outlier=None, ima
         image_norm: Normalization mode ('imagenet', 'zero_one', 'raw255')
         rotation_range: Max rotation angle in degrees (0=disabled)
         perspective_intensity: Perspective transform intensity (0=disabled, 0.05=mild)
+        fast_perspective: Use tf_perspective_batch_fast (same transform, no per-sample loops)
 
     Returns:
         augmented_images: [B, H, W, 3] float32
@@ -753,7 +825,8 @@ def tf_augment_batch(images, coords, has_doc, img_size=224, is_outlier=None, ima
 
     # Random perspective transform (if enabled)
     if perspective_intensity > 0:
-        images, coords = tf_perspective_batch(images, coords, has_doc, perspective_intensity, fill_value)
+        perspective = tf_perspective_batch_fast if fast_perspective else tf_perspective_batch
+        images, coords = perspective(images, coords, has_doc, perspective_intensity, fill_value)
 
     # Random horizontal flip (vectorized)
     flip_mask = tf.random.uniform([batch_size]) > 0.5

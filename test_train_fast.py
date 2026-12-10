@@ -1,0 +1,179 @@
+"""
+Checks that train_fast.py does the same things as train_ultra.py. Runs on CPU in about a minute.
+
+No optimizer step is executed: the pieces around the step are compared with the originals on fixed
+inputs, and the train step itself is only traced (the graph is built, not run).
+
+    python test_train_fast.py
+"""
+import os
+import sys
+import types
+
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+import numpy as np
+import tensorflow as tf
+
+tf.config.set_visible_devices([], "GPU")
+
+import train_fast as F
+import train_ultra as U
+from dataset import tf_augment_batch, tf_perspective_batch, tf_perspective_batch_fast
+
+rng = np.random.default_rng(0)
+S, B, N = 224, 64, 1000
+failures = []
+
+
+def check(name, ok, detail=""):
+    print(f"{'PASS' if ok else 'FAIL'}  {name}  {detail}", flush=True)
+    if not ok:
+        failures.append(name)
+
+
+def make_args(**over):
+    args = U.build_parser().parse_args(["--hf_dataset", "x", "--output_dir", "x"])
+    args.log_every, args.cache_dir = 20, None
+    for k, v in dict(img_size=S, num_bins=S, batch_size=B, use_gau=True, gau_hidden_dim=64, fc_expansion_dim=256,
+                     backbone_weights="none", **over).items():
+        setattr(args, k, v)
+    return args
+
+
+def make_model(args):
+    return U.create_model(backbone=args.backbone, alpha=args.alpha, backbone_weights=None, fpn_ch=args.fpn_ch,
+                          simcc_ch=args.simcc_ch, img_size=args.img_size, num_bins=args.num_bins, tau=args.tau,
+                          use_gau=args.use_gau, gau_hidden_dim=args.gau_hidden_dim, fc_expansion_dim=args.fc_expansion_dim)
+
+
+def make_loop(args, mixed=False):
+    from tensorflow import keras
+    model = make_model(args)
+    optimizer = keras.optimizers.AdamW(learning_rate=args.lr, weight_decay=args.weight_decay)
+    if mixed:
+        optimizer = keras.mixed_precision.LossScaleOptimizer(optimizer)
+    trainer = U.Trainer(model, optimizer, args.img_size, args.sigma_px, args.tau, args.w_simcc, args.w_coord, args.w_score,
+                        platform="cuda" if mixed else "cpu", augment=args.augment, accumulation_steps=args.accumulation_steps,
+                        label_smoothing=args.label_smoothing, mixup_alpha=args.mixup_alpha,
+                        rotation_range=args.rotation_range, perspective_intensity=args.perspective_intensity)
+    return F.FastLoop(model, optimizer, trainer, args, N, mixed), model, trainer
+
+
+images = rng.integers(0, 255, (N, S, S, 3), dtype=np.uint8)
+coords = rng.uniform(0.15, 0.85, (N, 8)).astype(np.float32)
+has_doc = (rng.random(N) > 0.15).astype(np.float32)
+
+# ---------------------------------------------------------------- 1. perspective
+x = tf.constant(((images[:B] / 255.0 - 0.45) / 0.225).astype(np.float32))
+c, h = tf.constant(coords[:B]), tf.constant(has_doc[:B])
+worst_img = worst_px = 0.0
+for intensity in (0.03, 0.1):
+    offsets = tf.constant(rng.uniform(-intensity, intensity, (B, 4, 2)).astype(np.float32))
+    img_a, crd_a = tf_perspective_batch(x, c, h, intensity, 0.0, offsets=offsets)
+    img_b, crd_b = tf_perspective_batch_fast(x, c, h, intensity, 0.0, offsets=offsets)
+    worst_px = max(worst_px, float(tf.reduce_max(tf.abs(crd_a - crd_b))) * S)
+    worst_img = max(worst_img, float(np.percentile(np.abs(img_a.numpy() - img_b.numpy()), 99.9)))
+check("perspective: corners equal to the per-sample version", worst_px < 0.02, f"max difference {worst_px:.4f} px")
+check("perspective: images equal to the per-sample version", worst_img < 0.02, f"99.9th percentile difference {worst_img:.4f} (pixel range about 4.4)")
+neg = np.where(has_doc[:B] < 0.5)[0]
+check("perspective: samples without a document keep their coordinates", np.allclose(crd_b.numpy()[neg], coords[:B][neg]))
+
+# ---------------------------------------------------------------- 2. batches
+ds = F.make_dataset(images, coords, has_doc, B, training=True, group=4)
+seen, ok, groups = [], True, []
+for _ in range(2):
+    epoch = []
+    for idx, img, crd, doc in ds:
+        i = idx.numpy()
+        ok &= bool((img.numpy() == images[i]).all() and (crd.numpy() == coords[i]).all() and (doc.numpy() == has_doc[i]).all())
+        ok &= img.shape[1] == B
+        groups.append(img.shape[0])
+        epoch.append(i.ravel())
+    seen.append(np.concatenate(epoch))
+check("train batches: content matches the indices, full batches only", ok)
+check("train batches: delivered in groups of one optimizer step", groups[:len(groups) // 2] == [4] * (N // B // 4) + ([N // B % 4] if N // B % 4 else []), str(groups[:len(groups) // 2]))
+check("train batches: every epoch is a permutation without repeats", all(len(set(e)) == len(e) == (N // B) * B for e in seen))
+check("train batches: a new order at every epoch", not np.array_equal(seen[0], seen[1]))
+val = np.concatenate([idx.numpy() for idx, *_ in F.make_dataset(images, coords, has_doc, B, training=False)])
+check("validation batches: all samples, in order", np.array_equal(val, np.arange(N)))
+legacy = U.FastDataset(images[:B], coords[:B], has_doc[:B], B, shuffle=False, drop_remainder=False, return_indices=False)
+legacy_images = next(iter(legacy.dataset))[0]
+check("normalization equal to train_ultra", np.allclose(F.normalize(tf.constant(images[:B])).numpy(), legacy_images.numpy(), atol=1e-6))
+
+# ---------------------------------------------------------------- 3. hard samples
+for top_k in (0.0, 0.1):
+    args = make_args(hard_mining=True, hard_mining_threshold=12.0, hard_mining_weight=2.5, hard_mining_top_k=top_k)
+    loop = types.SimpleNamespace(args=args, hard_threshold=12.0, hard_top_k=top_k,
+                                 hard_err=tf.Variable(tf.zeros([N])), hard_seen=tf.Variable(tf.zeros([N])),
+                                 hard_active=tf.Variable(True))
+    for name in ("hard_mask", "hard_weights", "hard_update", "hard_state", "hard_stats"):
+        setattr(loop, name, types.MethodType(getattr(F.FastLoop, name), loop))
+    step = tf.function(lambda idx, err: (loop.hard_weights(idx), loop.hard_update(idx, err))[0])
+    tracker = U.HardSampleTracker(threshold_px=12.0, top_k_fraction=top_k)
+    same = True
+    for _ in range(4):                                       # four epochs over the same samples
+        order = rng.permutation(N)
+        for s in range(0, (N // B) * B, B):
+            idx = order[s:s + B]
+            err = rng.gamma(2.0, 4.0, B).astype(np.float32)
+            expected = np.array([1.0 + 2.5 if tracker.is_hard(i) else 1.0 for i in idx], np.float32)
+            got = step(tf.constant(idx, tf.int64), tf.constant(err)).numpy()
+            tracker.update_from_training_batch(idx, err)
+            same &= bool(np.array_equal(expected, got))
+    tracker.recompute_hard_indices()
+    n_hard, avg = loop.hard_stats()
+    check(f"hard samples (top_k={top_k}): weights equal to HardSampleTracker at every step", same)
+    check(f"hard samples (top_k={top_k}): same count and mean error at the end",
+          n_hard == tracker.get_stats()[0] and abs(avg - tracker.get_stats()[1]) < 1e-3, f"{n_hard} hard, {avg:.2f} px")
+
+# ---------------------------------------------------------------- 4. EMA, validation step, tracing
+args = make_args(augment=True, rotation_range=10.0, perspective_intensity=0.03, ema_decay=0.999, accumulation_steps=4,
+                 hard_mining=True, hard_mining_weight=2.5, hard_mining_threshold=12.0)
+loop, model, trainer = make_loop(args)
+ema = U.EMAModel(model, decay=0.999)
+flush = tf.function(loop._ema_flush)
+for n_updates in (1, 4, 1, 3, 4):                            # updates received by each version of the weights
+    for w in model.trainable_weights:                        # stand-in for an optimizer step
+        w.assign(w + tf.random.normal(w.shape, stddev=0.01))
+    for _ in range(n_updates):
+        ema.update(model)
+    loop.ema_pending.assign(float(n_updates))
+    flush()
+worst = max(float(np.abs(a - b.numpy()).max()) for a, b in zip(ema.shadow_weights, loop.ema))
+check("EMA: n updates with the same weights written as one, equal to EMAModel", worst < 1e-6, f"max difference {worst:.1e}")
+before = [w.numpy().copy() for w in model.trainable_weights]
+loop.ema_apply()
+applied = all(np.allclose(w.numpy(), s.numpy()) for w, s in zip(model.trainable_weights, loop.ema))
+loop.ema_restore()
+restored = all(np.array_equal(w.numpy(), b) for w, b in zip(model.trainable_weights, before))
+check("EMA: averaged weights applied for validation, training weights restored after", applied and restored)
+
+batch = (tf.constant(images[:B]), tf.constant(coords[:B]), tf.constant(has_doc[:B]))
+pred, score, losses = loop.val_step(*batch)                  # inference only
+ref = trainer.val_step(legacy_images, batch[1], batch[2])
+check("validation step: predictions and losses equal to train_ultra",
+      np.allclose(pred.numpy(), ref[0].numpy(), atol=1e-5) and np.allclose(losses.numpy(), [float(v) for v in ref[2:]], atol=1e-5)
+      and np.allclose(score.numpy(), tf.sigmoid(ref[1]).numpy(), atol=1e-6))
+
+def specs(k):
+    return (tf.TensorSpec([k, B], tf.int64), tf.TensorSpec([k, B, S, S, 3], tf.uint8), tf.TensorSpec([k, B, 8], tf.float32), tf.TensorSpec([k, B], tf.float32))
+recipes = {
+    "320 recipe (augment, EMA, hard mining, accumulation 4)": (args, False),
+    "same, mixed precision": (args, True),
+    "plain (no augment, no EMA, no mining, no accumulation)": (make_args(), False),
+    "mixup + top-k mining": (make_args(mixup_alpha=0.2, hard_mining=True, hard_mining_top_k=0.1), False),
+}
+for name, (a, mixed) in recipes.items():
+    try:
+        if mixed:
+            tf.keras.mixed_precision.set_global_policy("mixed_float16")
+        lp = make_loop(a, mixed)[0]
+        ops = sum(len(lp.train_window.get_concrete_function(*specs(k)).graph.get_operations()) for k in {a.accumulation_steps, 1})
+        check(f"train step traces: {name}", True, f"{ops} graph operations, not executed")
+    except Exception as exc:
+        check(f"train step traces: {name}", False, repr(exc)[:300])
+    finally:
+        tf.keras.mixed_precision.set_global_policy("float32")
+
+print("\n" + ("ALL CHECKS PASSED" if not failures else f"{len(failures)} FAILED: {failures}"))
+sys.exit(1 if failures else 0)

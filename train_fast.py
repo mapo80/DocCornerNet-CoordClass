@@ -1,0 +1,555 @@
+"""
+train_fast.py - the training of train_ultra.py, with the per-step work moved off Python.
+
+Same model, loss, augmentation, schedule, checkpoints and command line as train_ultra.py.
+What changes is where the work of every step runs:
+
+  train_ultra.py, at every batch                        train_fast.py
+  ----------------------------------------------------  ------------------------------------------
+  one Python call per image to build the batch          batches gathered by tf.data, no Python
+  one graph call per batch, gradients accumulated       one graph call per optimizer step: the batches
+    in variables (one write per weight per batch)         of a step are summed inside the graph
+  EMA of the weights in numpy (every tensor to host)    EMA in the graph, written once per optimizer step
+  hard-sample weights and tracker in Python dicts       two vectors in the graph
+    (the tracker re-sorts every sample at every batch)
+  perspective: three per-sample loops (tf.map_fn)       closed form for the whole batch
+  about ten values read back from the GPU               sums kept in the graph, read every --log_every
+  inference model exported at every new best epoch      weights saved at a new best, one export at the end
+
+Deliberate differences in behaviour:
+  - the shuffle is a full permutation per epoch (train_ultra.py uses a 10k-sample buffer);
+  - nothing is trained before epoch 1 (train_ultra.py applies one gradient step as compile warmup);
+  - with --hard_mining_top_k, every sample tied at the k-th error counts as hard.
+
+Extra options: --log_every, --cache_dir.
+
+    python train_fast.py --hf_dataset /workspace/DocCornerDataset_v2 --output_dir /workspace/checkpoints/x ...
+"""
+
+import gc
+import hashlib
+import json
+import os
+import shutil
+import time
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import tensorflow as tf
+from tensorflow import keras
+from tqdm import tqdm
+
+from dataset import tf_augment_batch
+from train_ultra import (
+    IMAGENET_MEAN_TF,
+    IMAGENET_STD_TF,
+    Trainer,
+    ValidationMetrics,
+    _find_init_weights_path,
+    _normalize_backbone_weights,
+    build_parser,
+    create_inference_model,
+    create_model,
+    load_dataset_fast,
+    load_hf_dataset_to_numpy,
+    setup_platform,
+)
+
+OHEM_EMA_ALPHA = 0.3        # HardSampleTracker default in train_ultra.py
+
+
+# ============================================================================
+# Data
+# ============================================================================
+
+def _fingerprint(root: Path) -> str:
+    """Changes when the files that define the dataset change (parquet shards or split lists)."""
+    if not root.is_dir():
+        return str(root)                                    # a Hub name: nothing to stat
+    files = sorted(p for pattern in ("*.parquet", "*.txt") for p in root.rglob(pattern))
+    return "|".join(f"{p.relative_to(root)}:{p.stat().st_size}:{int(p.stat().st_mtime)}" for p in files)
+
+
+def load_split(args, split):
+    """One split, decoded and resized, as numpy arrays. With --cache_dir the arrays are kept on disk."""
+    def decode():
+        if args.hf_dataset:
+            return load_hf_dataset_to_numpy(args.hf_dataset, split, args.img_size, args.num_workers)
+        return load_dataset_fast(args.data_root, split, args.img_size, args.num_workers)
+
+    if not args.cache_dir:
+        return decode()
+    root = Path(args.hf_dataset or args.data_root)
+    key = hashlib.sha1(f"{root.resolve()}|{split}|{args.img_size}|{_fingerprint(root)}".encode()).hexdigest()[:16]
+    folder = Path(args.cache_dir) / f"{split}_{args.img_size}_{key}"
+    names = ("images", "coords", "has_doc")
+    if (folder / "done").exists():
+        start = time.time()
+        arrays = tuple(np.load(folder / f"{n}.npy") for n in names)
+        print(f"Loaded {split} from cache {folder} in {time.time() - start:.1f}s ({len(arrays[0])} images)", flush=True)
+        return arrays
+    arrays = decode()
+    folder.mkdir(parents=True, exist_ok=True)
+    for n, a in zip(names, arrays):
+        np.save(folder / f"{n}.npy", a)
+    (folder / "done").touch()
+    print(f"Cached {split} in {folder}", flush=True)
+    return arrays
+
+
+def make_dataset(images, coords, has_doc, batch_size, training, group=1):
+    """
+    Batches of (indices, uint8 images, coords, has_doc), gathered from tensors held in host memory.
+
+    The whole split stays in memory once; a batch is one tf.gather, run by tf.data threads with no Python.
+    Images are left uint8: they are normalized on the GPU inside the step.
+    Training: a new full permutation per epoch, incomplete last batch dropped, and the batches of one
+    optimizer step delivered together with a leading dimension (`group` batches, fewer in the last one).
+    Validation: in order, all samples, no leading dimension.
+    """
+    n = len(images)
+    with tf.device("/CPU:0"):
+        images_t, coords_t, has_doc_t = tf.constant(images), tf.constant(coords), tf.constant(has_doc)
+
+    def take(idx):
+        with tf.device("/CPU:0"):
+            return idx, tf.gather(images_t, idx), tf.gather(coords_t, idx), tf.gather(has_doc_t, idx)
+
+    ds = tf.data.Dataset.range(n)
+    if training:
+        ds = ds.shuffle(n, reshuffle_each_iteration=True)
+    ds = ds.batch(batch_size, drop_remainder=training)
+    if training:
+        ds = ds.batch(group)
+    ds = ds.map(take, num_parallel_calls=tf.data.AUTOTUNE)
+    return ds.prefetch(tf.data.AUTOTUNE)
+
+
+def normalize(images_u8):
+    """uint8 RGB -> ImageNet-normalized float32, as FastDataset._normalize_batch in train_ultra.py."""
+    images = tf.cast(images_u8, tf.float32) / 255.0
+    return (images - IMAGENET_MEAN_TF) / IMAGENET_STD_TF
+
+
+# ============================================================================
+# The step
+# ============================================================================
+
+class FastLoop:
+    """
+    One optimizer step, and one validation batch, as single graph calls.
+
+    The loss and the batch metrics are those of train_ultra.Trainer. Inside the same graph call this class
+    does what train_ultra.py does in Python around the step: input normalization, augmentation, the sum
+    of the gradients of the accumulated batches, hard-sample weights and tracker, EMA of the weights,
+    running sums. The result is the one train_ultra.py computes batch by batch (test_train_speed.py).
+    """
+
+    N_SUMS = 7      # loss, simcc, coord, score, iou, corner error, number of steps
+
+    def __init__(self, model, optimizer, trainer, args, n_train, mixed_precision):
+        self.model, self.optimizer, self.trainer, self.args = model, optimizer, trainer, args
+        self.mixed_precision = mixed_precision
+        self.accumulation = args.accumulation_steps
+        self.hard_threshold = float(args.hard_mining_threshold)
+        self.hard_top_k = float(args.hard_mining_top_k)
+
+        self.sums = tf.Variable(tf.zeros([self.N_SUMS]), trainable=False)
+        self.ema = self.backup = None
+        if args.ema_decay > 0:
+            self.ema = [tf.Variable(tf.convert_to_tensor(w), trainable=False) for w in model.trainable_weights]
+            self.backup = [tf.Variable(tf.convert_to_tensor(w), trainable=False) for w in model.trainable_weights]
+            # EMA updates owed to the current weights and not yet written (see _ema_flush).
+            self.ema_pending = tf.Variable(0.0, trainable=False)
+        if args.hard_mining:
+            # Per training sample: smoothed max corner error (px), and whether it has been seen yet.
+            self.hard_err = tf.Variable(tf.zeros([n_train]), trainable=False)
+            self.hard_seen = tf.Variable(tf.zeros([n_train]), trainable=False)
+            self.hard_active = tf.Variable(False, trainable=False)
+        try:
+            optimizer.build(model.trainable_variables)       # so that no variable is created while tracing
+        except Exception as exc:                             # older Keras builds on first use
+            print(f"  optimizer.build skipped: {exc}", flush=True)
+
+        # Traced once per number of batches in the call: the full group, and the shorter one closing an epoch.
+        self.train_window = tf.function(self._train_window)
+        self.val_step = tf.function(self._val_step)
+        self.ema_apply = tf.function(self._ema_apply)
+        self.ema_restore = tf.function(self._ema_restore)
+
+    # ---------------------------------------------------------------- hard samples
+    def hard_mask(self, err, seen, all_err, all_seen):
+        """Hard = seen, and smoothed error over the threshold or among the top-k fraction of the seen samples."""
+        hard = seen & (err >= self.hard_threshold)
+        if self.hard_top_k > 0:
+            k = tf.maximum(1, tf.cast(tf.reduce_sum(tf.cast(all_seen, tf.float32)) * self.hard_top_k, tf.int32))
+            ranked = tf.sort(tf.where(all_seen, all_err, -1.0), direction="DESCENDING")
+            hard = hard | (seen & (err >= ranked[k - 1]))
+        return hard
+
+    def hard_weights(self, idx):
+        """Loss weight per sample: 1, or 1 + hard_mining_weight for hard samples once mining is active."""
+        all_seen = self.hard_seen > 0.5
+        hard = self.hard_mask(tf.gather(self.hard_err, idx), tf.gather(all_seen, idx), self.hard_err, all_seen)
+        return tf.where(hard & self.hard_active, 1.0 + self.args.hard_mining_weight, 1.0)
+
+    def hard_update(self, idx, errors):
+        """Smoothed error of the samples of this batch: first value as it is, then an EMA."""
+        seen = tf.gather(self.hard_seen, idx) > 0.5
+        smoothed = OHEM_EMA_ALPHA * errors + (1.0 - OHEM_EMA_ALPHA) * tf.gather(self.hard_err, idx)
+        self.hard_err.scatter_nd_update(idx[:, None], tf.where(seen, smoothed, errors))
+        self.hard_seen.scatter_nd_update(idx[:, None], tf.ones_like(errors))
+
+    def hard_state(self):
+        """(indices of the seen samples, their errors, which are hard) as numpy, for stats and checkpoint."""
+        err, seen = self.hard_err.numpy(), self.hard_seen.numpy() > 0.5
+        hard = self.hard_mask(tf.constant(err), tf.constant(seen), tf.constant(err), tf.constant(seen)).numpy()
+        indices = np.nonzero(seen)[0].astype(np.int64)
+        return indices, err[indices], hard[indices]
+
+    def hard_stats(self):
+        _, errors, hard = self.hard_state()
+        return int(hard.sum()), float(errors[hard].mean()) if hard.any() else 0.0
+
+    def hard_save(self, path):
+        indices, errors, hard = self.hard_state()
+        if len(indices):
+            np.savez(path, indices=indices, errors=errors.astype(np.float32), hard_mask=hard,
+                     threshold_px=self.hard_threshold, top_k_fraction=self.hard_top_k)
+
+    def hard_load(self, path):
+        """Same file as HardSampleTracker.save in train_ultra.py. Call before the first step."""
+        data = np.load(path)
+        err, seen = np.zeros(self.hard_err.shape[0], np.float32), np.zeros(self.hard_err.shape[0], np.float32)
+        err[data["indices"]], seen[data["indices"]] = data["errors"], 1.0
+        self.hard_err.assign(err)
+        self.hard_seen.assign(seen)
+        if "threshold_px" in data:
+            self.hard_threshold = float(data["threshold_px"])
+        if "top_k_fraction" in data:
+            self.hard_top_k = float(data["top_k_fraction"])
+
+    # ---------------------------------------------------------------- EMA of the weights
+    def _ema_flush(self, extra=0):
+        """
+        Write the EMA updates owed to the current weights: the pending ones plus `extra`.
+
+        train_ultra.py updates the average after every batch, but the weights only change at an optimizer
+        step: n updates with the same weights are one update with decay**n. So the average is written when
+        the weights are about to change (and before it is read), not at every batch.
+        """
+        keep = tf.pow(self.args.ema_decay, self.ema_pending + float(extra))
+        for shadow, weight in zip(self.ema, self.model.trainable_weights):
+            shadow.assign(keep * shadow + (1.0 - keep) * tf.convert_to_tensor(weight))
+        self.ema_pending.assign(0.0)
+
+    def _ema_apply(self):
+        """Put the averaged weights in the model, keeping the training weights aside."""
+        self._ema_flush()
+        for backup, shadow, weight in zip(self.backup, self.ema, self.model.trainable_weights):
+            backup.assign(tf.convert_to_tensor(weight))
+            weight.assign(shadow)
+
+    def _ema_restore(self):
+        for backup, weight in zip(self.backup, self.model.trainable_weights):
+            weight.assign(backup)
+
+    # ---------------------------------------------------------------- steps
+    def _train_window(self, idx, images_u8, coords, has_doc):
+        """
+        One optimizer step over the batches of a group (leading dimension: 1 to accumulation_steps).
+
+        As train_ultra.py does over the same batches one call at a time: every batch has its own forward
+        pass (batch statistics included), the gradients are averaged, the optimizer is applied once.
+        """
+        trainer, args = self.trainer, self.args
+        n_batches = idx.shape[0]
+        variables = self.model.trainable_variables
+        full = n_batches == self.accumulation
+        if self.ema is not None:
+            # train_ultra.py updates the average after each batch: before the weights move that is every
+            # batch but the last of a full group (all of them, in the short group that closes an epoch).
+            self._ema_flush(extra=n_batches - 1 if full else n_batches)
+
+        summed, sums = None, []
+        for j in range(n_batches):
+            images, batch_coords, batch_doc = normalize(images_u8[j]), coords[j], has_doc[j]
+            if args.augment:
+                images, batch_coords = tf_augment_batch(
+                    images, batch_coords, batch_doc, args.img_size, image_norm="imagenet",
+                    rotation_range=args.rotation_range, perspective_intensity=args.perspective_intensity,
+                    fast_perspective=True,
+                )
+            if args.mixup_alpha > 0:
+                images, batch_coords, batch_doc = trainer.apply_mixup(images, batch_coords, batch_doc)
+            weights = self.hard_weights(idx[j]) if args.hard_mining else None
+
+            with tf.GradientTape() as tape:
+                total, coords_pred, loss_simcc, loss_coord, loss_score, _ = trainer._compute_loss(
+                    images, batch_coords, batch_doc, training=True, sample_weights=weights)
+                scaled = total
+                if self.mixed_precision and hasattr(self.optimizer, "scale_loss"):
+                    scaled = self.optimizer.scale_loss(total)
+            gradients = [g if g is not None else tf.zeros_like(v) for g, v in zip(tape.gradient(scaled, variables), variables)]
+            summed = gradients if summed is None else [a + g for a, g in zip(summed, gradients)]
+
+            if args.hard_mining:
+                self.hard_update(idx[j], trainer.compute_per_sample_max_corner_error(coords_pred, batch_coords, batch_doc))
+            iou, corner_err = trainer._batch_metrics(coords_pred, batch_coords, batch_doc)
+            sums.append(tf.stack([total, loss_simcc, loss_coord, loss_score, iou, corner_err, 1.0]))
+
+        self.optimizer.apply_gradients(zip([g / float(n_batches) for g in summed], variables))
+        if self.ema is not None and full:
+            self.ema_pending.assign(1.0)                     # the update after the batch that moved the weights
+        self.sums.assign_add(tf.add_n(sums))
+
+    def _val_step(self, images_u8, coords, has_doc):
+        coords_pred, score_logit, total, loss_simcc, loss_coord, loss_score = self.trainer.val_step(
+            normalize(images_u8), coords, has_doc)
+        return coords_pred, tf.sigmoid(score_logit), tf.stack([total, loss_simcc, loss_coord, loss_score])
+
+    def train_epoch(self, dataset, steps, desc="  Train"):
+        """One pass over the training batches. Returns the six epoch averages and the images per second."""
+        self.sums.assign(tf.zeros([self.N_SUMS]))
+        batch_size = self.args.batch_size
+        every = max(1, self.args.log_every // self.accumulation)
+        pbar = tqdm(total=steps, desc=desc, unit="batch", ncols=120, leave=True, ascii=True,
+                    bar_format="{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{postfix}]")
+        start = time.time()
+        for n, group in enumerate(dataset, 1):
+            self.train_window(*group)
+            pbar.update(int(group[0].shape[0]))
+            if n % every == 0:
+                s = self.sums.numpy()                        # the only read-back from the device
+                pbar.set_postfix({"loss": f"{s[0] / s[6]:.4f}", "err": f"{s[5] / s[6]:.1f}px", "iou": f"{s[4] / s[6]:.3f}",
+                                  "img/s": f"{s[6] * batch_size / (time.time() - start):.0f}"})
+        s = self.sums.numpy()
+        pbar.close()
+        steps_done = max(float(s[6]), 1.0)
+        return [float(v) / steps_done for v in s[:6]], steps_done * batch_size / (time.time() - start)
+
+    def validate(self, dataset, steps, coords_np, has_doc_np, desc="  Val  "):
+        """Validation with the EMA weights when enabled. Returns (four mean losses, metrics dict)."""
+        if self.ema is not None:
+            self.ema_apply()
+        preds, scores, losses = [], [], []
+        for _, images_u8, coords, has_doc in tqdm(dataset, total=steps, desc=desc, unit="batch", ncols=120, ascii=True):
+            pred, score, loss = self.val_step(images_u8, coords, has_doc)
+            preds.append(pred), scores.append(score), losses.append(loss)
+        if self.ema is not None:
+            self.ema_restore()
+        metrics = ValidationMetrics(img_size=self.args.img_size)
+        metrics.update(tf.concat(preds, 0).numpy(), coords_np, tf.concat(scores, 0).numpy(), has_doc_np)
+        return tf.stack(losses).numpy().mean(axis=0).tolist(), metrics.compute()
+
+
+# ============================================================================
+# Training
+# ============================================================================
+
+def save_best(loop, model, output_dir):
+    """A new best epoch: the weights (the averaged ones when EMA is on). Nothing else, to keep the epoch short."""
+    if loop.ema is not None:
+        loop.ema_apply()
+    model.save_weights(str(Path(output_dir) / "best_model.weights.h5"))
+    if loop.ema is not None:
+        loop.ema_restore()
+
+
+def export_best(model, output_dir):
+    """Once, when training ends: the inference model of the best epoch. Leaves the best weights in the model."""
+    best = Path(output_dir) / "best_model.weights.h5"
+    if best.exists():
+        model.load_weights(str(best))
+        create_inference_model(model).save(Path(output_dir) / "best_model_inference.keras")
+
+
+def load_init_weights(model, args, output_dir):
+    """Warm start, as in train_ultra.py."""
+    init_path = _find_init_weights_path(args.init_weights)
+    print(f"\nLoading init weights from: {init_path}", flush=True)
+    by_name_path = init_path
+    if init_path.name.endswith(".weights.h5"):               # Keras loads by name only from *.h5
+        by_name_path = output_dir / (init_path.name[: -len(".weights.h5")] + ".h5")
+        if not by_name_path.exists():
+            shutil.copy2(init_path, by_name_path)
+    if args.init_partial:
+        try:
+            model.load_weights(str(by_name_path), by_name=True, skip_mismatch=True)
+            print("Loaded init weights (partial)", flush=True)
+            return
+        except Exception as exc:
+            print(f"Warning: partial init load failed: {exc}\nRetrying strict init load...", flush=True)
+    model.load_weights(str(init_path))
+    print("Loaded init weights (strict)", flush=True)
+
+
+def main():
+    parser = build_parser()
+    parser.description = "Training of train_ultra.py with the per-step work moved off Python"
+    parser.add_argument("--log_every", type=int, default=20,
+                        help="Steps between two updates of the progress line (each one reads back from the device)")
+    parser.add_argument("--cache_dir", type=str, default=None,
+                        help="Folder where the decoded, resized splits are kept, so that later runs skip the JPEG decoding")
+    parser.set_defaults(num_workers=os.cpu_count() or 8)
+    args = parser.parse_args()
+
+    if args.download_hf:
+        parser.error("use train_ultra.py --download_hf to download the dataset")
+    if (args.data_root is None) == (args.hf_dataset is None):
+        parser.error("Specify exactly one of --data_root and --hf_dataset")
+    if args.output_dir is None:
+        parser.error("--output_dir is required")
+    if args.data_root is not None and args.val_split == "validation":
+        args.val_split = "val"
+
+    platform = setup_platform()
+    mixed_precision = platform == "cuda"
+
+    name = args.experiment_name or f"{args.backbone}_{args.img_size}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    output_dir = Path(args.output_dir) / name
+    output_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Output: {output_dir}", flush=True)
+    with open(output_dir / "config.json", "w") as f:
+        json.dump({**vars(args), "platform": platform, "mixed_precision": mixed_precision, "script": "train_fast.py"}, f, indent=2)
+
+    # ---------------------------------------------------------------- data
+    print("\n" + "=" * 80 + "\nLoading datasets...\n" + "=" * 80, flush=True)
+    # One split at a time: building the dataset copies the images once, so the numpy copy is freed first.
+    train_images, train_coords, train_has_doc = load_split(args, args.train_split)
+    n_train = len(train_images)
+    train_ds = make_dataset(train_images, train_coords.astype(np.float32), train_has_doc.astype(np.float32),
+                            args.batch_size, training=True, group=args.accumulation_steps)
+    del train_images, train_coords, train_has_doc
+    gc.collect()
+    val_images, val_coords, val_has_doc = load_split(args, args.val_split)
+    n_val = len(val_images)
+    val_coords, val_has_doc = val_coords.astype(np.float32), val_has_doc.astype(np.float32)
+    val_ds = make_dataset(val_images, val_coords, val_has_doc, args.batch_size, training=False)
+    del val_images
+    gc.collect()
+    train_steps = n_train // args.batch_size
+    val_steps = (n_val + args.batch_size - 1) // args.batch_size
+    print(f"Train: {n_train} images, {train_steps} steps of {args.batch_size}. Val: {n_val} images.", flush=True)
+
+    # ---------------------------------------------------------------- model
+    print("\n" + "=" * 80 + "\nCreating model...\n" + "=" * 80, flush=True)
+    model = create_model(
+        backbone=args.backbone, alpha=args.alpha, backbone_weights=_normalize_backbone_weights(args.backbone_weights),
+        fpn_ch=args.fpn_ch, simcc_ch=args.simcc_ch, img_size=args.img_size, num_bins=args.num_bins, tau=args.tau,
+        use_gau=args.use_gau, gau_hidden_dim=args.gau_hidden_dim, fc_expansion_dim=args.fc_expansion_dim,
+    )
+    print(f"Parameters: {model.count_params():,}", flush=True)
+    if args.init_weights:
+        load_init_weights(model, args, output_dir)
+
+    optimizer = keras.optimizers.AdamW(learning_rate=args.lr, weight_decay=args.weight_decay)
+    if mixed_precision:
+        from tensorflow.keras import mixed_precision as mp
+        optimizer = mp.LossScaleOptimizer(optimizer)
+
+    trainer = Trainer(
+        model, optimizer, args.img_size, args.sigma_px, args.tau, args.w_simcc, args.w_coord, args.w_score,
+        platform=platform, augment=args.augment, accumulation_steps=args.accumulation_steps,
+        label_smoothing=args.label_smoothing, mixup_alpha=args.mixup_alpha,
+        rotation_range=args.rotation_range, perspective_intensity=args.perspective_intensity,
+    )
+    loop = FastLoop(model, optimizer, trainer, args, n_train, mixed_precision)
+
+    hard_start_epoch = int(args.epochs * args.hard_mining_start)
+    hard_path = output_dir / "hard_samples.npz"
+    if args.hard_mining and hard_path.exists():
+        loop.hard_load(hard_path)
+        n_hard, avg_err = loop.hard_stats()
+        print(f"Loaded {n_hard} hard samples from checkpoint (avg err: {avg_err:.1f}px)", flush=True)
+
+    # ---------------------------------------------------------------- loop
+    print("\n" + "=" * 80, flush=True)
+    print(f"Starting training: {args.epochs} epochs, batch {args.batch_size} x {args.accumulation_steps} accumulation", flush=True)
+    print(f"augment={args.augment} rotation={args.rotation_range} perspective={args.perspective_intensity} "
+          f"mixup={args.mixup_alpha} ema={args.ema_decay} hard_mining={args.hard_mining} lr_schedule={args.lr_schedule}", flush=True)
+    print("The first steps of epoch 1 include the graph compilation.", flush=True)
+    print("=" * 80, flush=True)
+
+    best_iou, best_epoch, current_lr = 0.0, 0, args.lr
+    no_improve, lr_no_improve = 0, 0
+    history = {"train": [], "val": []}
+
+    for epoch in range(args.epochs):
+        epoch_start = time.time()
+
+        if epoch < args.warmup_epochs:
+            current_lr = args.lr * (epoch + 1) / args.warmup_epochs
+            optimizer.learning_rate.assign(current_lr)
+        elif args.lr_schedule == "cosine":
+            progress = (epoch - args.warmup_epochs) / (args.epochs - args.warmup_epochs)
+            current_lr = args.min_lr + 0.5 * (args.lr - args.min_lr) * (1 + np.cos(np.pi * progress))
+            optimizer.learning_rate.assign(current_lr)
+
+        status = f"Epoch {epoch + 1}/{args.epochs}"
+        if args.hard_mining:
+            if epoch >= hard_start_epoch:
+                loop.hard_active.assign(True)
+                status += f" [OHEM: {loop.hard_stats()[0]} hard samples]"
+            else:
+                status += f" [OHEM: inactive until epoch {hard_start_epoch + 1}]"
+        print(f"\n{status}", flush=True)
+
+        train_avg, train_rate = loop.train_epoch(train_ds, train_steps)
+        train_time = time.time() - epoch_start
+        val_losses, val_metrics = loop.validate(val_ds, val_steps, val_coords, val_has_doc)
+        if args.hard_mining:
+            loop.hard_save(hard_path)
+        epoch_time = time.time() - epoch_start
+
+        print(f"Epoch {epoch + 1:3d}/{args.epochs} | LR={current_lr:.1e} | {epoch_time:.1f}s "
+              f"(train {train_time:.1f}s at {train_rate:.0f} img/s, val {epoch_time - train_time:.1f}s)", flush=True)
+        print(f"    Train: loss={train_avg[0]:.4f} (simcc={train_avg[1]:.4f} coord={train_avg[2]:.4f} score={train_avg[3]:.4f})"
+              f"  err={train_avg[5]:.1f}px  IoU={train_avg[4]:.3f}", flush=True)
+        print(f"    Val:   loss={val_losses[0]:.4f} (simcc={val_losses[1]:.4f} coord={val_losses[2]:.4f} score={val_losses[3]:.4f})", flush=True)
+        print(f"           err_mean={val_metrics['corner_error_px']:.1f}px  err_p95={val_metrics['corner_error_p95_px']:.1f}px  "
+              f"err_max={val_metrics['corner_error_max_px']:.1f}px  err_worst={val_metrics['corner_error_worst_px']:.1f}px", flush=True)
+        print(f"           IoU={val_metrics['mean_iou']:.4f}  R@90={val_metrics['recall_90'] * 100:.1f}%  "
+              f"R@95={val_metrics['recall_95'] * 100:.1f}%  R@99={val_metrics['recall_99'] * 100:.1f}%  "
+              f"cls_acc={val_metrics['cls_accuracy'] * 100:.1f}%  cls_f1={val_metrics['cls_f1']:.3f}", flush=True)
+        if args.hard_mining:
+            n_hard, avg_err = loop.hard_stats()
+            print(f"           OHEM: {n_hard} hard samples (avg err: {avg_err:.1f}px) "
+                  f"[{'ACTIVE' if epoch >= hard_start_epoch else 'inactive'}]", flush=True)
+
+        history["train"].append(dict(zip(["loss", "loss_simcc", "loss_coord", "loss_score", "iou", "corner_err_px"], train_avg)))
+        history["val"].append({**dict(zip(["loss", "loss_simcc", "loss_coord", "loss_score"], val_losses)), **val_metrics,
+                               "epoch_time_s": epoch_time, "train_img_per_s": train_rate})
+
+        if val_metrics["mean_iou"] > best_iou:
+            best_iou, best_epoch = val_metrics["mean_iou"], epoch + 1
+            no_improve = lr_no_improve = 0
+            save_best(loop, model, output_dir)
+            print(f"  * New best IoU: {best_iou:.4f}", flush=True)
+        else:
+            no_improve += 1
+            lr_no_improve += 1
+            if args.lr_schedule == "plateau" and epoch >= args.warmup_epochs:
+                if lr_no_improve >= args.lr_patience and current_lr > args.min_lr:
+                    current_lr = max(current_lr * args.lr_factor, args.min_lr)
+                    optimizer.learning_rate.assign(current_lr)
+                    lr_no_improve = 0
+                    print(f"  -> Reduced LR to {current_lr:.2e}", flush=True)
+
+        with open(output_dir / "history.json", "w") as f:
+            json.dump(history, f, indent=2)
+        if no_improve >= args.patience:
+            print(f"\nEarly stopping at epoch {epoch + 1}", flush=True)
+            break
+
+    if loop.ema is not None:
+        loop.ema_apply()
+    model.save_weights(str(output_dir / "final_model.weights.h5"))
+    export_best(model, output_dir)
+    print("\n" + "=" * 80 + "\nTraining complete\n" + "=" * 80, flush=True)
+    print(f"Best epoch: {best_epoch} with IoU: {best_iou:.4f}\nOutput: {output_dir}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

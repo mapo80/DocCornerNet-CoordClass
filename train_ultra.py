@@ -1481,7 +1481,8 @@ def compute_metrics(coords_pred, coords_gt, has_doc, img_size, score_logit=None)
 # Main
 # ============================================================================
 
-def main():
+def build_parser():
+    """Command line of the training scripts (shared with train_fast.py)."""
     parser = argparse.ArgumentParser(description="Ultra-optimized cross-platform training")
 
     # Data
@@ -1600,6 +1601,11 @@ def main():
     parser.add_argument("--hard_mining_start", type=float, default=0.2,
                         help="Fraction of epochs before activating hard mining (curriculum, default: 0.2)")
 
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
 
     # Handle download mode
