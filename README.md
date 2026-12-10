@@ -1138,6 +1138,7 @@ Single tensor `[1, 9]`:
 ├── export.py          # Export (SavedModel, TFLite, ONNX)
 ├── export_onnx.py     # ONNX export
 ├── create_hf_dataset.py  # Create HuggingFace dataset
+├── audit_dataset.py   # Check a dataset folder before publishing it (paths, e-mails, tokens, image metadata)
 ├── setup_remote.sh    # Remote machine setup
 ├── requirements.txt   # Dependencies
 └── checkpoints/       # Pretrained models
