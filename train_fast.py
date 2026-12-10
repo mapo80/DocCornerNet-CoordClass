@@ -535,6 +535,8 @@ def main():
         args.val_split = "val"
 
     platform = setup_platform()
+    if args.jit and platform == "mps":
+        parser.error("--jit is not available on the Apple GPU: its Metal driver has no XLA (use it on CUDA or CPU)")
     mixed_precision = platform == "cuda"
 
     name = args.experiment_name or f"{args.backbone}_{args.img_size}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
