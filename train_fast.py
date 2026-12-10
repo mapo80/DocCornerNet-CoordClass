@@ -7,8 +7,8 @@ What changes is where the work of every step runs:
   train_ultra.py, at every batch                        train_fast.py
   ----------------------------------------------------  ------------------------------------------
   one Python call per image to build the batch          batches gathered by tf.data, no Python
-  one graph call per batch, gradients accumulated       one graph call per optimizer step: the batches
-    in variables (one write per weight per batch)         of a step are summed inside the graph
+  one graph call per batch, gradients accumulated       with --batches_per_call 0, one graph call per optimizer
+    in variables (one write per weight per batch)         step: its batches are summed inside the graph
   EMA of the weights in numpy (every tensor to host)    EMA in the graph, written once per optimizer step
   hard-sample weights and tracker in Python dicts       two vectors in the graph
     (the tracker re-sorts every sample at every batch)
@@ -21,7 +21,9 @@ Deliberate differences in behaviour:
   - nothing is trained before epoch 1 (train_ultra.py applies one gradient step as compile warmup);
   - with --hard_mining_top_k, every sample tied at the k-th error counts as hard.
 
-Extra options: --log_every, --cache_dir.
+Extra options: --log_every, --cache_dir, --batches_per_call (how many of the accumulated batches go in
+one graph call: 1 by default, 0 for all of them, i.e. one call per optimizer step; same result, measure
+which is faster on the machine in use: on Apple Metal one batch per call was four times faster).
 
     python train_fast.py --hf_dataset /workspace/DocCornerDataset_v2 --output_dir /workspace/checkpoints/x ...
 """
@@ -152,6 +154,7 @@ class FastLoop:
         self.model, self.optimizer, self.trainer, self.args = model, optimizer, trainer, args
         self.mixed_precision = mixed_precision
         self.accumulation = args.accumulation_steps
+        self.per_call = min(getattr(args, "batches_per_call", 0) or self.accumulation, self.accumulation)
         self.hard_threshold = float(args.hard_mining_threshold)
         self.hard_top_k = float(args.hard_mining_top_k)
 
@@ -167,12 +170,17 @@ class FastLoop:
             self.hard_err = tf.Variable(tf.zeros([n_train]), trainable=False)
             self.hard_seen = tf.Variable(tf.zeros([n_train]), trainable=False)
             self.hard_active = tf.Variable(False, trainable=False)
+        self.grad_sum = self.grad_count = None
+        if self.per_call < self.accumulation:
+            # An optimizer step spans several graph calls: the gradients wait here in between.
+            self.grad_sum = [tf.Variable(tf.zeros_like(v), trainable=False) for v in model.trainable_variables]
+            self.grad_count = tf.Variable(0.0, trainable=False)
         try:
             optimizer.build(model.trainable_variables)       # so that no variable is created while tracing
         except Exception as exc:                             # older Keras builds on first use
             print(f"  optimizer.build skipped: {exc}", flush=True)
 
-        # Traced once per number of batches in the call: the full group, and the shorter one closing an epoch.
+        # Traced once per number of batches in the call and per kind of call (see _train_window).
         self.train_window = tf.function(self._train_window)
         self.val_step = tf.function(self._val_step)
         self.ema_apply = tf.function(self._ema_apply)
@@ -256,21 +264,29 @@ class FastLoop:
             weight.assign(backup)
 
     # ---------------------------------------------------------------- steps
-    def _train_window(self, idx, images_u8, coords, has_doc):
+    def _train_window(self, idx, images_u8, coords, has_doc, apply=True, full=None):
         """
-        One optimizer step over the batches of a group (leading dimension: 1 to accumulation_steps).
+        The batches of one graph call (leading dimension), then the optimizer step if `apply`.
 
         As train_ultra.py does over the same batches one call at a time: every batch has its own forward
-        pass (batch statistics included), the gradients are averaged, the optimizer is applied once.
+        pass (batch statistics included), the gradients of the accumulated batches are averaged, the
+        optimizer is applied once. `apply` and `full` are python values: `apply` says that this call ends
+        an optimizer step, `full` that the step has all its accumulation_steps batches (false only for the
+        short step that closes an epoch). With the default --batches_per_call every call is a whole step.
         """
         trainer, args = self.trainer, self.args
         n_batches = idx.shape[0]
         variables = self.model.trainable_variables
-        full = n_batches == self.accumulation
+        if full is None:
+            full = n_batches == self.accumulation
         if self.ema is not None:
-            # train_ultra.py updates the average after each batch: before the weights move that is every
-            # batch but the last of a full group (all of them, in the short group that closes an epoch).
-            self._ema_flush(extra=n_batches - 1 if full else n_batches)
+            # train_ultra.py updates the average after each batch. With the weights unchanged those updates
+            # are only counted; they are written when the weights are about to move: every batch of the step
+            # but the last one (all of them, in the short step that closes an epoch).
+            if apply:
+                self._ema_flush(extra=n_batches - 1 if full else n_batches)
+            else:
+                self.ema_pending.assign_add(float(n_batches))
 
         summed, sums = None, []
         for j in range(n_batches):
@@ -299,9 +315,22 @@ class FastLoop:
             iou, corner_err = trainer._batch_metrics(coords_pred, batch_coords, batch_doc)
             sums.append(tf.stack([total, loss_simcc, loss_coord, loss_score, iou, corner_err, 1.0]))
 
-        self.optimizer.apply_gradients(zip([g / float(n_batches) for g in summed], variables))
-        if self.ema is not None and full:
-            self.ema_pending.assign(1.0)                     # the update after the batch that moved the weights
+        if self.grad_sum is not None:
+            for acc, g in zip(self.grad_sum, summed):
+                acc.assign_add(g)
+            self.grad_count.assign_add(float(n_batches))
+        if apply:
+            if self.grad_sum is not None:
+                averaged = [tf.convert_to_tensor(acc) / self.grad_count for acc in self.grad_sum]
+            else:
+                averaged = [g / float(n_batches) for g in summed]
+            self.optimizer.apply_gradients(zip(averaged, variables))
+            if self.grad_sum is not None:
+                for acc in self.grad_sum:
+                    acc.assign(tf.zeros_like(acc))
+                self.grad_count.assign(0.0)
+            if self.ema is not None and full:
+                self.ema_pending.assign(1.0)                 # the update after the batch that moved the weights
         self.sums.assign_add(tf.add_n(sums))
 
     def _val_step(self, images_u8, coords, has_doc):
@@ -313,13 +342,18 @@ class FastLoop:
         """One pass over the training batches. Returns the six epoch averages and the images per second."""
         self.sums.assign(tf.zeros([self.N_SUMS]))
         batch_size = self.args.batch_size
-        every = max(1, self.args.log_every // self.accumulation)
+        every = max(1, self.args.log_every // self.per_call)
+        done = 0
         pbar = tqdm(total=steps, desc=desc, unit="batch", ncols=120, leave=True, ascii=True,
                     bar_format="{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{postfix}]")
         start = time.time()
         for n, group in enumerate(dataset, 1):
-            self.train_window(*group)
-            pbar.update(int(group[0].shape[0]))
+            in_call = int(group[0].shape[0])
+            done += in_call
+            in_step = done % self.accumulation                # batches of the current optimizer step so far
+            last = done >= steps
+            self.train_window(*group, apply=in_step == 0 or last, full=in_step == 0)
+            pbar.update(in_call)
             if n % every == 0:
                 s = self.sums.numpy()                        # the only read-back from the device
                 pbar.set_postfix({"loss": f"{s[0] / s[6]:.4f}", "err": f"{s[5] / s[6]:.1f}px", "iou": f"{s[4] / s[6]:.3f}",
@@ -365,6 +399,11 @@ def export_best(model, output_dir):
         create_inference_model(model).save(Path(output_dir) / "best_model_inference.keras")
 
 
+def loop_group(args):
+    """Batches delivered together to one graph call."""
+    return min(args.batches_per_call or args.accumulation_steps, args.accumulation_steps)
+
+
 def load_init_weights(model, args, output_dir):
     """Warm start, as in train_ultra.py."""
     init_path = _find_init_weights_path(args.init_weights)
@@ -390,6 +429,9 @@ def main():
     parser.description = "Training of train_ultra.py with the per-step work moved off Python"
     parser.add_argument("--log_every", type=int, default=20,
                         help="Steps between two updates of the progress line (each one reads back from the device)")
+    parser.add_argument("--batches_per_call", type=int, default=1,
+                        help="Accumulated batches handled by one graph call: 1 = one call per batch (default), "
+                             "0 = all of them (one call per optimizer step). Same result; which is faster depends on the machine")
     parser.add_argument("--cache_dir", type=str, default=None,
                         help="Folder where the decoded, resized splits are kept, so that later runs skip the JPEG decoding")
     parser.set_defaults(num_workers=os.cpu_count() or 8)
@@ -420,7 +462,7 @@ def main():
     train_images, train_coords, train_has_doc = load_split(args, args.train_split)
     n_train = len(train_images)
     train_ds = make_dataset(train_images, train_coords.astype(np.float32), train_has_doc.astype(np.float32),
-                            args.batch_size, training=True, group=args.accumulation_steps)
+                            args.batch_size, training=True, group=loop_group(args))
     del train_images, train_coords, train_has_doc
     gc.collect()
     val_images, val_coords, val_has_doc = load_split(args, args.val_split)
@@ -466,7 +508,8 @@ def main():
 
     # ---------------------------------------------------------------- loop
     print("\n" + "=" * 80, flush=True)
-    print(f"Starting training: {args.epochs} epochs, batch {args.batch_size} x {args.accumulation_steps} accumulation", flush=True)
+    print(f"Starting training: {args.epochs} epochs, batch {args.batch_size} x {args.accumulation_steps} accumulation, "
+          f"{loop_group(args)} batches per graph call", flush=True)
     print(f"augment={args.augment} rotation={args.rotation_range} perspective={args.perspective_intensity} "
           f"mixup={args.mixup_alpha} ema={args.ema_decay} hard_mining={args.hard_mining} lr_schedule={args.lr_schedule}", flush=True)
     print("The first steps of epoch 1 include the graph compilation.", flush=True)

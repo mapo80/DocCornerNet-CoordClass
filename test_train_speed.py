@@ -33,7 +33,7 @@ HAS_DOC = (rng.random(N) > 0.15).astype(np.float32)
 
 def make_args(**over):
     args = U.build_parser().parse_args(["--hf_dataset", "x", "--output_dir", "x"])
-    args.log_every, args.cache_dir = 20, None
+    args.log_every, args.cache_dir, args.batches_per_call = 20, None, 0
     base = dict(img_size=S, num_bins=S, batch_size=B, accumulation_steps=ACC, use_gau=True, gau_hidden_dim=64,
                 fc_expansion_dim=256, ema_decay=0.999, hard_mining=True, hard_mining_threshold=12.0,
                 hard_mining_weight=2.5, lr=1e-3)
@@ -82,7 +82,7 @@ def test_1_one_graph_call_per_optimizer_step():
     loop, _, _ = make_loop(args)
     calls = []
     original = loop.train_window
-    loop.train_window = lambda *b: (calls.append(int(b[0].shape[0])), original(*b))[1]
+    loop.train_window = lambda *b, **kw: (calls.append(int(b[0].shape[0])), original(*b, **kw))[1]
     dataset = F.make_dataset(IMAGES, COORDS, HAS_DOC, B, training=True, group=ACC)
     loop.train_epoch(dataset, N // B)
     assert calls == [4, 4, 2], f"graph calls per epoch (batches in each): {calls}"
@@ -115,7 +115,7 @@ def test_3_no_gradient_accumulator_variables():
             f"(train_ultra.py adds {ACC * n_weights} for the accumulation)")
 
 
-def test_4_same_weights_as_train_ultra():
+def test_4_same_weights_as_train_ultra(batches_per_call=0):
     """
     Two optimizer steps and an incomplete one: weights, averaged weights and hard-sample state as train_ultra.py.
 
@@ -123,7 +123,7 @@ def test_4_same_weights_as_train_ultra():
     part in ten million does not return the same weights. That spread is the resolution of the comparison:
     train_fast.py must stay within it. Plain SGD is used so that equal weights mean equal gradients.
     """
-    args = make_args()
+    args = make_args(batches_per_call=batches_per_call)
     order = rng.permutation(N).reshape(N // B, B)                      # ten batches: 4 + 4 + 2
     ref_model = make_model(args)
     start = [w.numpy().copy() for w in ref_model.weights]
@@ -159,8 +159,10 @@ def test_4_same_weights_as_train_ultra():
     for shadow, w in zip(loop.ema, model.trainable_weights):
         shadow.assign(tf.convert_to_tensor(w))
     loop.hard_active.assign(True)
-    for first in range(0, len(order), ACC):
-        loop.train_window(*window(list(order[first:first + ACC])))
+    per_call = batches_per_call or ACC                                  # the calls train_epoch makes over these batches
+    for first in range(0, len(order), per_call):
+        done = min(first + per_call, len(order))
+        loop.train_window(*window(list(order[first:done])), apply=done % ACC == 0 or done == len(order), full=done % ACC == 0)
     fast_weights = [w.numpy().copy() for w in model.weights]
     loop.ema_apply(); fast_ema = [w.numpy().copy() for w in model.trainable_weights]; loop.ema_restore()
     _, _, fast_hard = loop.hard_state()
@@ -180,6 +182,11 @@ def test_4_same_weights_as_train_ultra():
     return (f"weights moved by {moved:.2f}; difference from train_ultra.py {d_w:.1e} against a rounding spread of {noise_w:.1e} "
             f"(typical tensor: {typical(ref[0], fast_weights):.1e} against {typical(ref[0], nudged[0]):.1e}); "
             f"averaged weights {d_ema:.1e} against {noise_ema:.1e}; hard-sample errors {d_err:.1e} px against {noise_err:.1e}; same hard samples")
+
+
+def test_4b_same_weights_one_batch_per_call():
+    """The same comparison with --batches_per_call 1: an optimizer step spread over four graph calls."""
+    return test_4_same_weights_as_train_ultra(batches_per_call=1)
 
 
 def test_5_improvement_saves_weights_only():
@@ -221,7 +228,7 @@ def test_6_bookkeeping_cost():
                                  hard_err=tf.Variable(tf.zeros([n])), hard_seen=tf.Variable(tf.zeros([n])), hard_active=tf.Variable(True),
                                  ema=[tf.Variable(tf.convert_to_tensor(w)) for w in model.trainable_weights],
                                  ema_pending=tf.Variable(0.0), sums=tf.Variable(tf.zeros([7])))
-    for name in ("hard_mask", "hard_weights", "hard_update", "_ema_flush"):
+    for name in ("hard_mask", "hard_weights", "hard_update", "_ema_flush"):  # noqa
         setattr(loop, name, types.MethodType(getattr(F.FastLoop, name), loop))
     @tf.function
     def bookkeeping(idx, images_u8, crd, doc):

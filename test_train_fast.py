@@ -33,7 +33,7 @@ def check(name, ok, detail=""):
 
 def make_args(**over):
     args = U.build_parser().parse_args(["--hf_dataset", "x", "--output_dir", "x"])
-    args.log_every, args.cache_dir = 20, None
+    args.log_every, args.cache_dir, args.batches_per_call = 20, None, 0
     for k, v in dict(img_size=S, num_bins=S, batch_size=B, use_gau=True, gau_hidden_dim=64, fc_expansion_dim=256,
                      backbone_weights="none", **over).items():
         setattr(args, k, v)
