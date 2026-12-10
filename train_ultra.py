@@ -6,8 +6,7 @@ Key optimizations:
 2. Pre-allocated numpy arrays (no memory spikes)
 3. tf.data pipeline with cache + prefetch
 4. Mixed precision on CUDA
-5. XLA JIT compilation on CUDA
-6. Efficient training loop with minimal overhead
+5. Efficient training loop with minimal overhead
 
 Supports multiple data sources:
 - Local directory with images/, labels/, split files (--data_root)
@@ -257,8 +256,8 @@ def setup_platform():
                         break
 
             if is_nvidia:
-                # NVIDIA GPU optimizations
-                os.environ['TF_XLA_FLAGS'] = '--tf_xla_auto_jit=2'
+                # NVIDIA GPU optimizations. No XLA here: TF_XLA_FLAGS is read when tensorflow is imported,
+                # setting it at this point never had any effect (train_fast.py --jit compiles the step).
                 os.environ['TF_GPU_THREAD_MODE'] = 'gpu_private'
 
                 for gpu in gpus:
@@ -268,7 +267,6 @@ def setup_platform():
                 from tensorflow.keras import mixed_precision
                 mixed_precision.set_global_policy('mixed_float16')
                 print(f"  Mixed precision: mixed_float16", flush=True)
-                print(f"  XLA JIT: enabled", flush=True)
                 print("=" * 80 + "\n", flush=True)
                 return 'cuda'
         except Exception as e:
@@ -1775,7 +1773,7 @@ def main():
     )
 
     # ========================================================================
-    # Warmup (compile XLA kernels)
+    # Warmup (traces the graphs)
     # ========================================================================
     print("\nCompiling (warmup)...", flush=True)
     for batch in tqdm(

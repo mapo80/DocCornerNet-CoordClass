@@ -15,15 +15,21 @@ What changes is where the work of every step runs:
   perspective: three per-sample loops (tf.map_fn)       closed form for the whole batch
   about ten values read back from the GPU               sums kept in the graph, read every --log_every
   inference model exported at every new best epoch      weights saved at a new best, one export at the end
+  batch copied to the GPU inside the step               copied ahead by a background thread (CUDA)
+  XLA announced but never started (see setup_platform)  with --jit, the step compiled by XLA as one block
 
 Deliberate differences in behaviour:
   - the shuffle is a full permutation per epoch (train_ultra.py uses a 10k-sample buffer);
   - nothing is trained before epoch 1 (train_ultra.py applies one gradient step as compile warmup);
   - with --hard_mining_top_k, every sample tied at the k-th error counts as hard.
 
-Extra options: --log_every, --cache_dir, --batches_per_call (how many of the accumulated batches go in
-one graph call: 1 by default, 0 for all of them, i.e. one call per optimizer step; same result, measure
-which is faster on the machine in use: on Apple Metal one batch per call was four times faster).
+Extra options: --log_every, --cache_dir, and two whose best value depends on the GPU (bench_speed.sh
+measures them; the result is the same, test_train_speed.py):
+  --jit                 compile the step with XLA. A step is some 5,000 small operations per batch and
+                        10,000 more when the optimizer is applied; compiled, they are one block. On a CPU
+                        the compiled step is slower (XLA's CPU convolutions): it is meant for CUDA.
+  --batches_per_call    how many of the accumulated batches go in one graph call: 1 by default, 0 for all
+                        of them (one call per optimizer step). On Apple Metal one per call was four times faster.
 
     python train_fast.py --hf_dataset /workspace/DocCornerDataset_v2 --output_dir /workspace/checkpoints/x ...
 """
@@ -33,9 +39,13 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
+
+# Read by TensorFlow when the GPU devices are created: must be in the environment before the import.
+os.environ.setdefault("TF_GPU_THREAD_MODE", "gpu_private")
 
 import numpy as np
 import tensorflow as tf
@@ -55,10 +65,44 @@ from train_ultra import (
     create_model,
     load_dataset_fast,
     load_hf_dataset_to_numpy,
-    setup_platform,
 )
 
 OHEM_EMA_ALPHA = 0.3        # HardSampleTracker default in train_ultra.py
+
+
+def setup_platform():
+    """
+    'cuda' (memory growth, mixed precision), 'mps' or 'cpu'.
+
+    Not train_ultra.setup_platform: that one sets TF_XLA_FLAGS when TensorFlow has already read it (at
+    import), so the XLA compilation it announces never starts, and it lists the devices with
+    device_lib.list_local_devices, which creates the GPU devices, and reserves their memory, before memory
+    growth is requested. Here nothing creates a device before the settings are in place, and compilation is
+    asked explicitly with --jit.
+    """
+    gpus = tf.config.list_physical_devices("GPU")
+    print("\n" + "=" * 80 + "\nPlatform Configuration\n" + "=" * 80, flush=True)
+    if gpus and sys.platform != "darwin":
+        for gpu in gpus:
+            tf.config.experimental.set_memory_growth(gpu, True)      # leaves room for a second training on the card
+            print(f"  GPU: {tf.config.experimental.get_device_details(gpu).get('device_name', gpu.name)}", flush=True)
+        keras.mixed_precision.set_global_policy("mixed_float16")
+        platform = "cuda"
+        print("  Mixed precision: mixed_float16, memory growth on", flush=True)
+    elif gpus:
+        platform = "mps"
+        print("  Apple Metal, float32", flush=True)
+    else:
+        platform = "cpu"
+        threads = os.cpu_count() or 4
+        try:
+            tf.config.threading.set_intra_op_parallelism_threads(threads)
+            tf.config.threading.set_inter_op_parallelism_threads(threads)
+        except RuntimeError as exc:
+            print(f"  Threading config skipped: {exc}", flush=True)
+        print(f"  CPU, {threads} threads", flush=True)
+    print("=" * 80 + "\n", flush=True)
+    return platform
 
 
 # ============================================================================
@@ -88,7 +132,8 @@ def load_split(args, split):
     names = ("images", "coords", "has_doc")
     if (folder / "done").exists():
         start = time.time()
-        arrays = tuple(np.load(folder / f"{n}.npy") for n in names)
+        # Mapped, not read: make_dataset copies the images into a tensor, and the file pages can be dropped.
+        arrays = tuple(np.load(folder / f"{n}.npy", mmap_mode="r" if n == "images" else None) for n in names)
         print(f"Loaded {split} from cache {folder} in {time.time() - start:.1f}s ({len(arrays[0])} images)", flush=True)
         return arrays
     arrays = decode()
@@ -100,7 +145,7 @@ def load_split(args, split):
     return arrays
 
 
-def make_dataset(images, coords, has_doc, batch_size, training, group=1):
+def make_dataset(images, coords, has_doc, batch_size, training, group=1, device=None):
     """
     Batches of (indices, uint8 images, coords, has_doc), gathered from tensors held in host memory.
 
@@ -109,6 +154,8 @@ def make_dataset(images, coords, has_doc, batch_size, training, group=1):
     Training: a new full permutation per epoch, incomplete last batch dropped, and the batches of one
     optimizer step delivered together with a leading dimension (`group` batches, fewer in the last one).
     Validation: in order, all samples, no leading dimension.
+    With `device` (the GPU) the batches are copied there by a background thread, ahead of the step that
+    uses them; otherwise the copy happens inside the step, which waits for it.
     """
     n = len(images)
     with tf.device("/CPU:0"):
@@ -125,6 +172,8 @@ def make_dataset(images, coords, has_doc, batch_size, training, group=1):
     if training:
         ds = ds.batch(group)
     ds = ds.map(take, num_parallel_calls=tf.data.AUTOTUNE)
+    if device:
+        return ds.apply(tf.data.experimental.prefetch_to_device(device, buffer_size=4))
     return ds.prefetch(tf.data.AUTOTUNE)
 
 
@@ -132,6 +181,24 @@ def normalize(images_u8):
     """uint8 RGB -> ImageNet-normalized float32, as FastDataset._normalize_batch in train_ultra.py."""
     images = tf.cast(images_u8, tf.float32) / 255.0
     return (images - IMAGENET_MEAN_TF) / IMAGENET_STD_TF
+
+
+def batch_metrics(coords_pred, coords_gt, has_doc, img_size):
+    """
+    Mean box IoU and mean corner error (px) over the samples with a document: Trainer._batch_metrics.
+
+    The original selects the samples with tf.boolean_mask, whose output size depends on the data: XLA
+    cannot compile it. Here the same means are taken with a 0/1 mask.
+    """
+    mask = tf.cast(tf.not_equal(has_doc, 0.0), tf.float32)             # the original casts has_doc to bool
+    count = tf.reduce_sum(mask)
+    corner_err = tf.reduce_sum(tf.reduce_mean(tf.abs(coords_pred - coords_gt), axis=-1) * mask) * float(img_size)
+    pred, gt = tf.reshape(coords_pred, [-1, 4, 2]), tf.reshape(coords_gt, [-1, 4, 2])
+    pred_min, pred_max = tf.reduce_min(pred, axis=1), tf.reduce_max(pred, axis=1)
+    gt_min, gt_max = tf.reduce_min(gt, axis=1), tf.reduce_max(gt, axis=1)
+    inter = tf.reduce_prod(tf.maximum(tf.minimum(pred_max, gt_max) - tf.maximum(pred_min, gt_min), 0.0), axis=-1)
+    union = tf.reduce_prod(pred_max - pred_min, axis=-1) + tf.reduce_prod(gt_max - gt_min, axis=-1) - inter + 1e-9
+    return tf.math.divide_no_nan(tf.reduce_sum(inter / union * mask), count), tf.math.divide_no_nan(corner_err, count)
 
 
 # ============================================================================
@@ -142,10 +209,16 @@ class FastLoop:
     """
     One optimizer step, and one validation batch, as single graph calls.
 
-    The loss and the batch metrics are those of train_ultra.Trainer. Inside the same graph call this class
-    does what train_ultra.py does in Python around the step: input normalization, augmentation, the sum
-    of the gradients of the accumulated batches, hard-sample weights and tracker, EMA of the weights,
-    running sums. The result is the one train_ultra.py computes batch by batch (test_train_speed.py).
+    The loss is that of train_ultra.Trainer. Inside the same graph call this class does what train_ultra.py
+    does in Python around the step: input normalization, augmentation, the sum of the gradients of the
+    accumulated batches, hard-sample weights and tracker, EMA of the weights, running sums. The result is
+    the one train_ultra.py computes batch by batch (test_train_speed.py).
+
+    A call has two parts. `_prepare` builds the input of each batch (normalization, augmentation, mixup).
+    `_train_core` is everything else: with --jit XLA compiles it as one block, where otherwise the executor
+    launches some 5,000 small operations per batch and 10,000 more at each optimizer step (batch
+    normalization is not fused in Keras 3, and the optimizer and the EMA run a chain of operations per
+    weight tensor). The warp of the augmentation has no XLA kernel: that is why `_prepare` stays outside.
     """
 
     N_SUMS = 7      # loss, simcc, coord, score, iou, corner error, number of steps
@@ -155,6 +228,7 @@ class FastLoop:
         self.mixed_precision = mixed_precision
         self.accumulation = args.accumulation_steps
         self.per_call = min(getattr(args, "batches_per_call", 0) or self.accumulation, self.accumulation)
+        self.jit = bool(getattr(args, "jit", False))
         self.hard_threshold = float(args.hard_mining_threshold)
         self.hard_top_k = float(args.hard_mining_top_k)
 
@@ -182,7 +256,8 @@ class FastLoop:
 
         # Traced once per number of batches in the call and per kind of call (see _train_window).
         self.train_window = tf.function(self._train_window)
-        self.val_step = tf.function(self._val_step)
+        self.train_core = tf.function(self._train_core, jit_compile=self.jit)
+        self.val_step = tf.function(self._val_step, jit_compile=self.jit)
         self.ema_apply = tf.function(self._ema_apply)
         self.ema_restore = tf.function(self._ema_restore)
 
@@ -264,6 +339,20 @@ class FastLoop:
             weight.assign(backup)
 
     # ---------------------------------------------------------------- steps
+    def _prepare(self, images_u8, coords, has_doc):
+        """The input of one batch: normalization, augmentation, mixup."""
+        args = self.args
+        images = normalize(images_u8)
+        if args.augment:
+            images, coords = tf_augment_batch(
+                images, coords, has_doc, args.img_size, image_norm="imagenet",
+                rotation_range=args.rotation_range, perspective_intensity=args.perspective_intensity,
+                fast_perspective=True,
+            )
+        if args.mixup_alpha > 0:
+            images, coords, has_doc = self.trainer.apply_mixup(images, coords, has_doc)
+        return images, coords, has_doc
+
     def _train_window(self, idx, images_u8, coords, has_doc, apply=True, full=None):
         """
         The batches of one graph call (leading dimension), then the optimizer step if `apply`.
@@ -272,13 +361,20 @@ class FastLoop:
         pass (batch statistics included), the gradients of the accumulated batches are averaged, the
         optimizer is applied once. `apply` and `full` are python values: `apply` says that this call ends
         an optimizer step, `full` that the step has all its accumulation_steps batches (false only for the
-        short step that closes an epoch). With the default --batches_per_call every call is a whole step.
+        short step that closes an epoch). With --batches_per_call 0 every call is a whole step.
         """
-        trainer, args = self.trainer, self.args
         n_batches = idx.shape[0]
-        variables = self.model.trainable_variables
         if full is None:
             full = n_batches == self.accumulation
+        batches = [self._prepare(images_u8[j], coords[j], has_doc[j]) for j in range(n_batches)]
+        images, coords, has_doc = (tuple(part) for part in zip(*batches))
+        self.train_core(idx, images, coords, has_doc, apply=apply, full=full)
+
+    def _train_core(self, idx, images, coords, has_doc, apply, full):
+        """Forward, loss and gradients of each prepared batch, then gradient sum, optimizer, EMA, running sums."""
+        trainer, args = self.trainer, self.args
+        n_batches = len(images)
+        variables = self.model.trainable_variables
         if self.ema is not None:
             # train_ultra.py updates the average after each batch. With the weights unchanged those updates
             # are only counted; they are written when the weights are about to move: every batch of the step
@@ -290,20 +386,10 @@ class FastLoop:
 
         summed, sums = None, []
         for j in range(n_batches):
-            images, batch_coords, batch_doc = normalize(images_u8[j]), coords[j], has_doc[j]
-            if args.augment:
-                images, batch_coords = tf_augment_batch(
-                    images, batch_coords, batch_doc, args.img_size, image_norm="imagenet",
-                    rotation_range=args.rotation_range, perspective_intensity=args.perspective_intensity,
-                    fast_perspective=True,
-                )
-            if args.mixup_alpha > 0:
-                images, batch_coords, batch_doc = trainer.apply_mixup(images, batch_coords, batch_doc)
             weights = self.hard_weights(idx[j]) if args.hard_mining else None
-
             with tf.GradientTape() as tape:
                 total, coords_pred, loss_simcc, loss_coord, loss_score, _ = trainer._compute_loss(
-                    images, batch_coords, batch_doc, training=True, sample_weights=weights)
+                    images[j], coords[j], has_doc[j], training=True, sample_weights=weights)
                 scaled = total
                 if self.mixed_precision and hasattr(self.optimizer, "scale_loss"):
                     scaled = self.optimizer.scale_loss(total)
@@ -311,8 +397,8 @@ class FastLoop:
             summed = gradients if summed is None else [a + g for a, g in zip(summed, gradients)]
 
             if args.hard_mining:
-                self.hard_update(idx[j], trainer.compute_per_sample_max_corner_error(coords_pred, batch_coords, batch_doc))
-            iou, corner_err = trainer._batch_metrics(coords_pred, batch_coords, batch_doc)
+                self.hard_update(idx[j], trainer.compute_per_sample_max_corner_error(coords_pred, coords[j], has_doc[j]))
+            iou, corner_err = batch_metrics(coords_pred, coords[j], has_doc[j], args.img_size)
             sums.append(tf.stack([total, loss_simcc, loss_coord, loss_score, iou, corner_err, 1.0]))
 
         if self.grad_sum is not None:
@@ -432,6 +518,8 @@ def main():
     parser.add_argument("--batches_per_call", type=int, default=1,
                         help="Accumulated batches handled by one graph call: 1 = one call per batch (default), "
                              "0 = all of them (one call per optimizer step). Same result; which is faster depends on the machine")
+    parser.add_argument("--jit", action="store_true",
+                        help="Compile the step with XLA as one block instead of launching its operations one by one")
     parser.add_argument("--cache_dir", type=str, default=None,
                         help="Folder where the decoded, resized splits are kept, so that later runs skip the JPEG decoding")
     parser.set_defaults(num_workers=os.cpu_count() or 8)
@@ -461,14 +549,15 @@ def main():
     # One split at a time: building the dataset copies the images once, so the numpy copy is freed first.
     train_images, train_coords, train_has_doc = load_split(args, args.train_split)
     n_train = len(train_images)
+    device = "/GPU:0" if platform == "cuda" else None
     train_ds = make_dataset(train_images, train_coords.astype(np.float32), train_has_doc.astype(np.float32),
-                            args.batch_size, training=True, group=loop_group(args))
+                            args.batch_size, training=True, group=loop_group(args), device=device)
     del train_images, train_coords, train_has_doc
     gc.collect()
     val_images, val_coords, val_has_doc = load_split(args, args.val_split)
     n_val = len(val_images)
     val_coords, val_has_doc = val_coords.astype(np.float32), val_has_doc.astype(np.float32)
-    val_ds = make_dataset(val_images, val_coords, val_has_doc, args.batch_size, training=False)
+    val_ds = make_dataset(val_images, val_coords, val_has_doc, args.batch_size, training=False, device=device)
     del val_images
     gc.collect()
     train_steps = n_train // args.batch_size
@@ -509,7 +598,7 @@ def main():
     # ---------------------------------------------------------------- loop
     print("\n" + "=" * 80, flush=True)
     print(f"Starting training: {args.epochs} epochs, batch {args.batch_size} x {args.accumulation_steps} accumulation, "
-          f"{loop_group(args)} batches per graph call", flush=True)
+          f"{loop_group(args)} batches per graph call, step {'compiled with XLA' if args.jit else 'not compiled'}", flush=True)
     print(f"augment={args.augment} rotation={args.rotation_range} perspective={args.perspective_intensity} "
           f"mixup={args.mixup_alpha} ema={args.ema_decay} hard_mining={args.hard_mining} lr_schedule={args.lr_schedule}", flush=True)
     print("The first steps of epoch 1 include the graph compilation.", flush=True)

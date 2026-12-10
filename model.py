@@ -1024,7 +1024,10 @@ def build_doccorner_simcc_v3(
     # P3 is [B, 28, 28, fpn_ch] - medium resolution features
 
     # Multi-scale fusion: combine P2 and upsampled P3 for richer features
-    p3_up_feat = layers.UpSampling2D(size=2, interpolation="bilinear", name="simcc_p3_up")(p3)
+    # Bilinear resize returns float32 whatever it receives. Declared float32, the layer gets its input
+    # already cast: same numbers, and under mixed precision XLA can compile its gradient (with a float16
+    # input the XLA kernel returns a gradient of the wrong type).
+    p3_up_feat = layers.UpSampling2D(size=2, interpolation="bilinear", name="simcc_p3_up", dtype="float32")(p3)
     p_fused = layers.Concatenate(name="simcc_fuse")([p2, p3_up_feat])  # [B, 56, 56, 2*fpn_ch]
 
     # Refine fused features
@@ -1041,8 +1044,9 @@ def build_doccorner_simcc_v3(
 
     # Upsample marginals to num_bins resolution
     # [B, 56, fpn_ch] -> [B, num_bins, fpn_ch]
-    x_marginal = Resize1D(target_length=num_bins, name="x_marginal_resize")(x_marginal)  # [B, 224, fpn_ch]
-    y_marginal = Resize1D(target_length=num_bins, name="y_marginal_resize")(y_marginal)  # [B, 224, fpn_ch]
+    # float32 for the same reason as simcc_p3_up
+    x_marginal = Resize1D(target_length=num_bins, name="x_marginal_resize", dtype="float32")(x_marginal)  # [B, 224, fpn_ch]
+    y_marginal = Resize1D(target_length=num_bins, name="y_marginal_resize", dtype="float32")(y_marginal)  # [B, 224, fpn_ch]
 
     # 1D convolutions for coordinate refinement along each axis
     x_feat = conv1d_layer(simcc_ch, 5, padding="same", name="simcc_x_conv1")(x_marginal)

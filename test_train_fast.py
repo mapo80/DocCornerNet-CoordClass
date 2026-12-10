@@ -155,6 +155,27 @@ check("validation step: predictions and losses equal to train_ultra",
       np.allclose(pred.numpy(), ref[0].numpy(), atol=1e-5) and np.allclose(losses.numpy(), [float(v) for v in ref[2:]], atol=1e-5)
       and np.allclose(score.numpy(), tf.sigmoid(ref[1]).numpy(), atol=1e-6))
 
+# batch metrics: the masked version against Trainer._batch_metrics (tf.boolean_mask)
+worst = 0.0
+for doc in (has_doc[:B], np.zeros(B, np.float32), np.ones(B, np.float32), (has_doc[:B] * 0.7).astype(np.float32)):
+    p_, g_ = tf.constant(rng.uniform(0, 1, (B, 8)).astype(np.float32)), tf.constant(coords[:B])
+    ours = [float(v) for v in F.batch_metrics(p_, g_, tf.constant(doc), S)]
+    theirs = [float(v) for v in trainer._batch_metrics(p_, g_, tf.constant(doc))]
+    worst = max(worst, abs(ours[0] - theirs[0]), abs(ours[1] - theirs[1]) / max(theirs[1], 1.0))
+check("batch metrics equal to train_ultra (mixed, no document, all documents, soft labels)", worst < 1e-5, f"max difference {worst:.1e}")
+
+# the resize layers declared float32 in model.py: same numbers as with a float16 input
+half = tf.cast(tf.random.normal([4, 12, 1, 8], seed=1), tf.float16)
+def resized(v, cast):
+    with tf.GradientTape() as tape:
+        tape.watch(v)
+        out = tf.image.resize(tf.cast(v, tf.float32) if cast else v, (48, 1), method="bilinear")
+        total = tf.reduce_sum(out ** 2)
+    return out.numpy(), tape.gradient(total, v).numpy()
+(o1, g1), (o2, g2) = resized(half, False), resized(half, True)
+check("bilinear resize: float16 input and input cast to float32 give identical output and gradient",
+      np.array_equal(o1, o2) and np.array_equal(g1, g2))
+
 def specs(k):
     return (tf.TensorSpec([k, B], tf.int64), tf.TensorSpec([k, B, S, S, 3], tf.uint8), tf.TensorSpec([k, B, 8], tf.float32), tf.TensorSpec([k, B], tf.float32))
 recipes = {
