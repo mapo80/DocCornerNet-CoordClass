@@ -516,7 +516,19 @@ def download_hf_dataset(hf_dataset: str, output_dir: str, splits: list = None, h
     print(f"You can now use: --hf_dataset {output_path}", flush=True)
 
 
-def load_dataset_from_parquet(parquet_dir: str, split: str, img_size: int, num_workers: int = 8):
+def nearest_resize(rgb, size):
+    """
+    Square resize that takes, for each output pixel, the source pixel at int(d * source / size): what the
+    application does before the model (segmentation.cpp), with the same float32 arithmetic.
+    """
+    h, w = rgb.shape[:2]
+    d = np.arange(size, dtype=np.float32)
+    sx = np.minimum((d * np.float32(np.float32(w) / np.float32(size))).astype(np.int64), w - 1)
+    sy = np.minimum((d * np.float32(np.float32(h) / np.float32(size))).astype(np.int64), h - 1)
+    return rgb[sy][:, sx]
+
+
+def load_dataset_from_parquet(parquet_dir: str, split: str, img_size: int, num_workers: int = 8, resize: str = "linear"):
     """
     Load dataset directly from local Parquet files (no HF caching).
 
@@ -525,6 +537,7 @@ def load_dataset_from_parquet(parquet_dir: str, split: str, img_size: int, num_w
         split: Split name ('train', 'validation', 'test')
         img_size: Target image size
         num_workers: Number of workers for parallel processing
+        resize: "linear" (bilinear) or "nearest" (as the application: see nearest_resize)
 
     Returns:
         images: np.ndarray [N, H, W, 3] uint8
@@ -659,10 +672,14 @@ def load_dataset_from_parquet(parquet_dir: str, split: str, img_size: int, num_w
             img = Image.open(io.BytesIO(img_bytes))
             if img.mode != "RGB":
                 img = img.convert("RGB")
+            if resize == "nearest":
+                return idx, nearest_resize(np.asarray(img, dtype=np.uint8), img_size)
             img = img.resize((img_size, img_size), Image.BILINEAR)
             return idx, np.asarray(img, dtype=np.uint8)
         # OpenCV uses BGR, convert to RGB
         img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        if resize == "nearest":
+            return idx, nearest_resize(img, img_size)
         # Resize
         img = cv2.resize(img, (img_size, img_size), interpolation=cv2.INTER_LINEAR)
         return idx, img
@@ -698,7 +715,7 @@ def load_dataset_from_parquet(parquet_dir: str, split: str, img_size: int, num_w
     return images, coords, has_doc
 
 
-def load_hf_dataset_to_numpy(hf_dataset: str, split: str, img_size: int, num_workers: int = 64):
+def load_hf_dataset_to_numpy(hf_dataset: str, split: str, img_size: int, num_workers: int = 64, resize: str = "linear"):
     """
     Load dataset from HuggingFace (Hub or local Parquet files).
 
@@ -716,11 +733,13 @@ def load_hf_dataset_to_numpy(hf_dataset: str, split: str, img_size: int, num_wor
     """
     # Check if this looks like a local path (contains / or \, or starts with .)
     is_local_path = "/" in hf_dataset or "\\" in hf_dataset or hf_dataset.startswith(".")
+    if resize != "linear" and not (is_local_path and Path(hf_dataset).is_dir()):
+        raise ValueError("resize='nearest' needs a local dataset folder")
 
     if is_local_path:
         hf_path = Path(hf_dataset)
         if hf_path.exists() and hf_path.is_dir():
-            return load_dataset_from_parquet(str(hf_path), split, img_size, num_workers)
+            return load_dataset_from_parquet(str(hf_path), split, img_size, num_workers, resize)
         else:
             raise FileNotFoundError(
                 f"Local dataset directory not found: {hf_path.absolute()}\n"
@@ -1049,6 +1068,8 @@ class Trainer:
         self.w_simcc = tf.constant(w_simcc, dtype=tf.float32)
         self.w_coord = tf.constant(w_coord, dtype=tf.float32)
         self.w_score = tf.constant(w_score, dtype=tf.float32)
+        # --hard_mining_score: the weight of the hard samples applies to the presence loss as well
+        self.hard_weight_on_score = False
         self.label_smoothing_tf = tf.constant(label_smoothing, dtype=tf.float32)
         self.mixup_alpha_tf = tf.constant(mixup_alpha, dtype=tf.float32)
 
@@ -1179,12 +1200,17 @@ class Trainer:
             loss_simcc = tf.reduce_sum(ce * has_doc) / n_pos
             loss_coord = tf.reduce_sum(loss_per_sample * has_doc) / n_pos
 
-        # Score loss (not weighted - document detection should remain balanced)
+        # Score loss. By default the hard samples do not weigh more here: they push the shared layers towards
+        # the corners only. With hard_weight_on_score they weigh the same on both, normalized like the corner
+        # losses by the number of samples and not by the sum of the weights.
         loss_score = tf.nn.sigmoid_cross_entropy_with_logits(
             labels=has_doc[:, None],
             logits=score_logit
         )
-        loss_score = tf.reduce_mean(loss_score)
+        if sample_weights is not None and self.hard_weight_on_score:
+            loss_score = tf.reduce_sum(loss_score[:, 0] * sample_weights) / tf.cast(tf.shape(loss_score)[0], tf.float32)
+        else:
+            loss_score = tf.reduce_mean(loss_score)
 
         total_loss = self.w_simcc * loss_simcc + self.w_coord * loss_coord + self.w_score * loss_score
 
@@ -1542,6 +1568,12 @@ def build_parser():
                         help="Hidden dimension for GAU self-attention")
     parser.add_argument("--fc_expansion_dim", type=int, default=0,
                         help="FC expansion dimension before classification (0=disabled, 256=RTMPose default)")
+    parser.add_argument("--score_from", type=str, default="c5", choices=["c5", "c4"],
+                        help="Backbone level the document-presence output reads. c4: the backbone ends at stride 16, "
+                             "without the last blocks that only that output uses")
+    parser.add_argument("--score_ch", type=int, default=0,
+                        help="Channels of a stride-2 separable convolution placed before the pooling of the "
+                             "document-presence output (0: none, the output reads the backbone level as it is)")
 
     # Loss
     parser.add_argument("--sigma_px", type=float, default=3.0,
@@ -1589,6 +1621,8 @@ def build_parser():
     # Hard Mining (OHEM)
     parser.add_argument("--hard_mining", action="store_true",
                         help="Enable Online Hard Example Mining")
+    parser.add_argument("--hard_mining_score", action="store_true",
+                        help="Hard samples weigh more on the document-presence loss too, not only on the corner losses")
     parser.add_argument("--hard_mining_weight", type=float, default=4.0,
                         help="Extra weight for hard samples (total = 1 + this, default: 4.0)")
     parser.add_argument("--hard_mining_threshold", type=float, default=10.0,
@@ -1712,6 +1746,8 @@ def main():
         use_gau=args.use_gau,
         gau_hidden_dim=args.gau_hidden_dim,
         fc_expansion_dim=args.fc_expansion_dim,
+        score_from=args.score_from,
+        score_ch=args.score_ch,
     )
     print(f"Parameters: {model.count_params():,}", flush=True)
     if args.use_gau:
@@ -1771,6 +1807,7 @@ def main():
         rotation_range=args.rotation_range,
         perspective_intensity=args.perspective_intensity
     )
+    trainer.hard_weight_on_score = args.hard_mining_score
 
     # ========================================================================
     # Warmup (traces the graphs)

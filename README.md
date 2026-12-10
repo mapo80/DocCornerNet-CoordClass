@@ -1039,43 +1039,31 @@ python export_tflite_int8.py \
 
 ---
 
-## Remote Training (RunPod, Lambda Labs, etc.)
+## Remote Training (rented NVIDIA GPU)
 
-### One-Line Setup
-
-```bash
-curl -sSL https://raw.githubusercontent.com/mapo80/DocCornerNet-CoordClass/main/setup_remote.sh | bash -s -- --download-dataset
-```
-
-### Full Workflow
+Measured on a RunPod A40 (Ubuntu 24.04, Python 3.12, 9 vCPU) at 224 px on DocCornerDataset v2:
+one epoch (40,968 images) takes about 23 s with `train_fast.py --jit`, 81 s without `--jit`, about
+6 minutes with `train_ultra.py`. A whole training of the recipe is about 30 minutes.
 
 ```bash
-# 1. SSH into remote machine
-ssh root@<HOST> -p <PORT> -i ~/.ssh/id_ed25519
+# 1. On the machine (the code can also be copied there with rsync instead of cloned)
+git clone --branch vnext2 https://github.com/mapo80/DocCornerNet-CoordClass.git /workspace/DocCornerNet
+bash /workspace/DocCornerNet/setup_remote.sh /workspace    # environment, dataset from Hugging Face, GPU check
+source /workspace/env.sh
 
-# 2. Setup + download dataset
-curl -sSL https://raw.githubusercontent.com/mapo80/DocCornerNet-CoordClass/main/setup_remote.sh | bash -s -- --download-dataset --output-dir /workspace/hf_dataset --repo-dir /workspace/DocCornerNet-CoordClass
+# 2. Which training script is fastest on this card (two epochs per variant)
+bash /workspace/DocCornerNet/bench_speed.sh /workspace/DocCornerDataset /workspace/bench
 
-# 3. Train
-cd /workspace/DocCornerNet-CoordClass
-nohup python train_ultra.py \
-    --hf_dataset /workspace/hf_dataset \
-    --output_dir /workspace/checkpoints \
-    --backbone mobilenetv2 \
-    --alpha 0.35 \
-    --img_size 256 \
-    --num_bins 256 \
-    --batch_size 512 \
-    --epochs 200 \
-    --augment \
-    > /workspace/training.log 2>&1 &
+# 3. The training (the recipe is in train_recipe.sh; MODEL=slim for the slim model)
+bash /workspace/DocCornerNet/train_recipe.sh /workspace/DocCornerDataset /workspace/runs my_run 224 \
+    --jit --cache_dir /workspace/cache
 
-# 4. Monitor
-tail -f /workspace/training.log
-
-# 5. Download results (from local)
-scp -P <PORT> -i ~/.ssh/id_ed25519 root@<HOST>:/workspace/checkpoints/*/best_model.weights.h5 ./
+# 4. Results, from the local machine
+rsync -az -e "ssh -p <PORT>" root@<HOST>:/workspace/runs/my_run/ ./my_run/
 ```
+
+`setup_remote.sh` pins the versions the tests ran on (TensorFlow 2.17.1, Keras 3.13.2, NumPy 1.26.4,
+pyarrow 23.0.1, OpenCV 4.11.0.86). TensorFlow brings its own CUDA: the image only needs the driver.
 
 ---
 
@@ -1129,6 +1117,9 @@ Single tensor `[1, 9]`:
 ├── metrics.py         # Evaluation metrics + OHEM support
 │   ├── ValidationMetrics.update_with_indices()   # Track sample indices
 │   └── ValidationMetrics.compute_with_indices()  # Return per-sample errors
+├── train_fast.py      # Same training as train_ultra.py with the per-step work on the GPU (use this one)
+├── train_recipe.sh    # One training of the current recipe (MODEL=production or slim)
+├── bench_speed.sh     # Speed of the training scripts on the machine at hand
 ├── train_ultra.py     # Training script with OHEM support
 │   ├── HardSampleTracker        # Hard sample tracking class
 │   ├── FastDataset              # Dataset with optional index tracking
@@ -1139,7 +1130,7 @@ Single tensor `[1, 9]`:
 ├── export_onnx.py     # ONNX export
 ├── create_hf_dataset.py  # Create HuggingFace dataset
 ├── audit_dataset.py   # Check a dataset folder before publishing it (paths, e-mails, tokens, image metadata)
-├── setup_remote.sh    # Remote machine setup
+├── setup_remote.sh    # Prepares a rented NVIDIA machine: environment, code, dataset, GPU check
 ├── requirements.txt   # Dependencies
 └── checkpoints/       # Pretrained models
     ├── mobilenetv2_224_best/      # Validation best (224px, α=0.35)

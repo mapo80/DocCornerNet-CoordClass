@@ -129,6 +129,8 @@ def main():
         use_gau=cfg.get("use_gau", False),
         gau_hidden_dim=cfg.get("gau_hidden_dim", 64),
         fc_expansion_dim=cfg.get("fc_expansion_dim", 256),
+        score_from=cfg.get("score_from", "c5"),
+        score_ch=cfg.get("score_ch", 0),
     )
 
     # Load weights

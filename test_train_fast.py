@@ -94,6 +94,11 @@ check("train batches: content matches the indices, full batches only", ok)
 check("train batches: delivered in groups of one optimizer step", groups[:len(groups) // 2] == [4] * (N // B // 4) + ([N // B % 4] if N // B % 4 else []), str(groups[:len(groups) // 2]))
 check("train batches: every epoch is a permutation without repeats", all(len(set(e)) == len(e) == (N // B) * B for e in seen))
 check("train batches: a new order at every epoch", not np.array_equal(seen[0], seen[1]))
+# Validation images can be resized as the application does (--val_resize nearest).
+picture = rng.integers(0, 256, (37, 61, 3), dtype=np.uint8)     # the application: source pixel int(d * source / size), in float32
+expected = np.array([[picture[min(int(np.float32(y) * np.float32(np.float32(37) / np.float32(S))), 36),
+                              min(int(np.float32(x) * np.float32(np.float32(61) / np.float32(S))), 60)] for x in range(S)] for y in range(S)])
+check("nearest resize equal to the application's formula, pixel by pixel", np.array_equal(U.nearest_resize(picture, S), expected))
 val = np.concatenate([idx.numpy() for idx, *_ in F.make_dataset(images, coords, has_doc, B, training=False)])
 check("validation batches: all samples, in order", np.array_equal(val, np.arange(N)))
 legacy = U.FastDataset(images[:B], coords[:B], has_doc[:B], B, shuffle=False, drop_remainder=False, return_indices=False)
@@ -195,6 +200,40 @@ for name, (a, mixed) in recipes.items():
         check(f"train step traces: {name}", False, repr(exc)[:300])
     finally:
         tf.keras.mixed_precision.set_global_policy("float32")
+
+# The model options given on the command line reach the model that is trained (--score_from once did not:
+# the "slim" training ran with the whole backbone).
+recipe = ["--hf_dataset", "x", "--backbone", "mobilenetv2", "--alpha", "0.35", "--backbone_weights", "none",
+          "--img_size", "224", "--num_bins", "224", "--fpn_ch", "32", "--simcc_ch", "96"]
+sizes = {name: F.build_model(U.build_parser().parse_args(recipe + extra)).count_params()
+         for name, extra in (("production", ["--use_gau", "--gau_hidden_dim", "64", "--fc_expansion_dim", "256"]), ("slim", ["--score_from", "c4"]), ("slim with a presence block", ["--score_from", "c4", "--score_ch", "96"]))}
+check("model options of the command line reach the trained model",
+      sizes == {"production": 547003, "slim": 182569, "slim with a presence block": 203017}, str(sizes))
+
+# The value the best epoch is chosen by: what the application gets, presence output included.
+square = np.array([.2, .2, .8, .2, .8, .8, .2, .8], np.float32)
+u = F.usable_iou(np.stack([square] * 4), np.stack([square, square, square * 0, square * 0]), np.array([.9, .1, .1, .9]), np.array([1, 1, 0, 0]))
+check("usable IoU: a document found counts its IoU, a document missed 0, an empty scene 1 if recognised", abs(u - 0.5) < 1e-6, f"{u:.3f}")
+
+# ---------------------------------------------------------------- 5. platform
+# On an NVIDIA GPU the devices exist as soon as train_ultra is imported (it creates tensors while it loads):
+# from then on set_memory_growth is refused ("Physical devices cannot be modified after being initialized").
+import inspect
+
+check("GPU memory growth asked through the environment, not once the devices exist",
+      os.environ.get("TF_FORCE_GPU_ALLOW_GROWTH") == "true" and "set_memory_growth(" not in inspect.getsource(F.setup_platform))
+
+# In a container the CPU count of the host is not what the process may use: the cgroup quota is.
+import tempfile
+
+with tempfile.TemporaryDirectory() as tmp:
+    host = F.usable_cpus(tmp)                                   # no cgroup files: the count of the machine
+    open(os.path.join(tmp, "cpu.max"), "w").write("150000 100000\n")
+    limited = F.usable_cpus(tmp)
+    open(os.path.join(tmp, "cpu.max"), "w").write("max 100000\n")
+    unlimited = F.usable_cpus(tmp)
+check("CPU count: the quota of the container wins over the count of the host",
+      host >= 2 and limited == 2 and unlimited == host, f"host {host}, quota of 1.5 CPUs -> {limited}, no quota -> {unlimited}")
 
 print("\n" + ("ALL CHECKS PASSED" if not failures else f"{len(failures)} FAILED: {failures}"))
 sys.exit(1 if failures else 0)

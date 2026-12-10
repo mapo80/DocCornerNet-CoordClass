@@ -935,6 +935,8 @@ def build_doccorner_simcc_v3(
     use_gau: bool = False,
     gau_hidden_dim: int = 64,
     fc_expansion_dim: int = 0,
+    score_from: str = "c5",
+    score_ch: int = 0,
 ):
     """
     Build DocCornerNetV3 model with correct SimCC (MMPose style).
@@ -1139,7 +1141,19 @@ def build_doccorner_simcc_v3(
     # =========================================================================
     # Score Head: Document presence classification
     # =========================================================================
-    score_features = GlobalAveragePool2DAsAvgPool(impl=score_pool_impl_resolved, name="score_gap")(c5)
+    # With "c4" the backbone ends at stride 16: its last blocks, which only this output reads (more than
+    # half of the weights of the model with MobileNetV2 0.35), are not part of the model at all.
+    if score_from not in ("c5", "c4"):
+        raise ValueError(f"score_from must be 'c5' or 'c4', got {score_from!r}")
+    score_source = c5 if score_from == "c5" else c4
+    if score_ch > 0:
+        # A block of its own before the pooling. Read straight from C4, the output is one neuron on the mean of
+        # the channels of a layer that was trained for the corners: it found the corners of a document and
+        # then said there was none (848 documents missed out of 5,866, against 297 with the whole backbone).
+        score_source = layers.SeparableConv2D(score_ch, 3, strides=2, padding="same", use_bias=False, name="score_sepconv")(score_source)
+        score_source = layers.BatchNormalization(name="score_bn")(score_source)
+        score_source = layers.ReLU(6.0, name="score_relu")(score_source)
+    score_features = GlobalAveragePool2DAsAvgPool(impl=score_pool_impl_resolved, name="score_gap")(score_source)
     score_logit = layers.Dense(
         1,
         bias_initializer=keras.initializers.Constant(score_init_bias),
@@ -1184,6 +1198,8 @@ def create_model(
     use_gau: bool = False,
     gau_hidden_dim: int = 64,
     fc_expansion_dim: int = 0,
+    score_from: str = "c5",
+    score_ch: int = 0,
 ):
     """
     Factory function to create DocCornerNetV3 training model with SimCC.
@@ -1230,6 +1246,8 @@ def create_model(
         use_gau=use_gau,
         gau_hidden_dim=gau_hidden_dim,
         fc_expansion_dim=fc_expansion_dim,
+        score_from=score_from,
+        score_ch=score_ch,
     )
 
 

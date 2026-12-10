@@ -44,8 +44,38 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+
+def usable_cpus(cgroup: str = "/sys/fs/cgroup") -> int:
+    """
+    CPUs this process can really use. In a container os.cpu_count() is the host's count (96 on a machine
+    that grants 8): starting that many workers makes them fight over the few CPUs granted, and the image
+    decoding ran thirty times slower. The real limit is the quota of the cgroup.
+    """
+    count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 4)
+    try:
+        quota, period = Path(cgroup, "cpu.max").read_text().split()               # cgroup v2
+    except (OSError, ValueError):
+        try:
+            quota = Path(cgroup, "cpu/cpu.cfs_quota_us").read_text().strip()      # cgroup v1
+            period = Path(cgroup, "cpu/cpu.cfs_period_us").read_text().strip()
+        except OSError:
+            return count
+    if quota in ("max", "-1"):
+        return count
+    return max(1, min(count, round(int(quota) / int(period))))
+
+
+CPUS = usable_cpus()
+if CPUS < (os.cpu_count() or CPUS):
+    # TensorFlow sizes its thread pools on the host's count too. Read at import.
+    os.environ.setdefault("TF_NUM_INTRAOP_THREADS", str(CPUS))
+    os.environ.setdefault("TF_NUM_INTEROP_THREADS", str(CPUS))
+
 # Read by TensorFlow when the GPU devices are created: must be in the environment before the import.
+# Memory growth is asked here and not with set_memory_growth: the modules imported below create tensors
+# while they load, which creates the devices, and after that the call is refused.
 os.environ.setdefault("TF_GPU_THREAD_MODE", "gpu_private")
+os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")      # leaves room for a second training on the card
 
 import numpy as np
 import tensorflow as tf
@@ -53,6 +83,7 @@ from tensorflow import keras
 from tqdm import tqdm
 
 from dataset import tf_augment_batch
+from metrics import compute_polygon_iou
 from train_ultra import (
     IMAGENET_MEAN_TF,
     IMAGENET_STD_TF,
@@ -77,14 +108,13 @@ def setup_platform():
     Not train_ultra.setup_platform: that one sets TF_XLA_FLAGS when TensorFlow has already read it (at
     import), so the XLA compilation it announces never starts, and it lists the devices with
     device_lib.list_local_devices, which creates the GPU devices, and reserves their memory, before memory
-    growth is requested. Here nothing creates a device before the settings are in place, and compilation is
-    asked explicitly with --jit.
+    growth is requested. Here memory growth comes from the environment (set at the top of this file), and
+    compilation is asked explicitly with --jit.
     """
     gpus = tf.config.list_physical_devices("GPU")
     print("\n" + "=" * 80 + "\nPlatform Configuration\n" + "=" * 80, flush=True)
     if gpus and sys.platform != "darwin":
         for gpu in gpus:
-            tf.config.experimental.set_memory_growth(gpu, True)      # leaves room for a second training on the card
             print(f"  GPU: {tf.config.experimental.get_device_details(gpu).get('device_name', gpu.name)}", flush=True)
         keras.mixed_precision.set_global_policy("mixed_float16")
         platform = "cuda"
@@ -94,7 +124,7 @@ def setup_platform():
         print("  Apple Metal, float32", flush=True)
     else:
         platform = "cpu"
-        threads = os.cpu_count() or 4
+        threads = CPUS
         try:
             tf.config.threading.set_intra_op_parallelism_threads(threads)
             tf.config.threading.set_inter_op_parallelism_threads(threads)
@@ -117,18 +147,24 @@ def _fingerprint(root: Path) -> str:
     return "|".join(f"{p.relative_to(root)}:{p.stat().st_size}:{int(p.stat().st_mtime)}" for p in files)
 
 
-def load_split(args, split):
-    """One split, decoded and resized, as numpy arrays. With --cache_dir the arrays are kept on disk."""
+def load_split(args, split, resize="linear"):
+    """
+    One split, decoded and resized, as numpy arrays. With --cache_dir the arrays are kept on disk.
+    resize: "linear" (bilinear) or "nearest" (as the application does: train_ultra.nearest_resize).
+    """
     def decode():
         if args.hf_dataset:
-            return load_hf_dataset_to_numpy(args.hf_dataset, split, args.img_size, args.num_workers)
+            return load_hf_dataset_to_numpy(args.hf_dataset, split, args.img_size, args.num_workers, resize)
+        if resize != "linear":
+            raise ValueError("resize='nearest' needs --hf_dataset")
         return load_dataset_fast(args.data_root, split, args.img_size, args.num_workers)
 
     if not args.cache_dir:
         return decode()
     root = Path(args.hf_dataset or args.data_root)
+    variant = "" if resize == "linear" else f"_{resize}"          # the bilinear cache keeps the name it had
     key = hashlib.sha1(f"{root.resolve()}|{split}|{args.img_size}|{_fingerprint(root)}".encode()).hexdigest()[:16]
-    folder = Path(args.cache_dir) / f"{split}_{args.img_size}_{key}"
+    folder = Path(args.cache_dir) / f"{split}_{args.img_size}{variant}_{key}"
     names = ("images", "coords", "has_doc")
     if (folder / "done").exists():
         start = time.time()
@@ -143,6 +179,22 @@ def load_split(args, split):
     (folder / "done").touch()
     print(f"Cached {split} in {folder}", flush=True)
     return arrays
+
+
+def usable_iou(pred_coords, gt_coords, scores, has_doc):
+    """
+    What the application gets, averaged over the images. A document counts the IoU of its quadrilateral if
+    the presence output says there is a document (score > 0.5), and 0 if it says there is none, however good
+    the corners are; an empty scene counts 1 if the output says so, 0 otherwise.
+    The mean IoU alone ignores the presence output: the best epoch by IoU is the best corner finder, not
+    the best model for the application.
+    """
+    scores, has_doc = np.asarray(scores).reshape(-1), np.asarray(has_doc).reshape(-1) == 1
+    said_document = scores > 0.5
+    value = np.where(has_doc, 0.0, 1.0 - said_document)
+    for i in np.flatnonzero(has_doc & said_document):
+        value[i] = compute_polygon_iou(pred_coords[i], gt_coords[i])
+    return float(value.mean())
 
 
 def make_dataset(images, coords, has_doc, batch_size, training, group=1, device=None):
@@ -460,8 +512,9 @@ class FastLoop:
         if self.ema is not None:
             self.ema_restore()
         metrics = ValidationMetrics(img_size=self.args.img_size)
-        metrics.update(tf.concat(preds, 0).numpy(), coords_np, tf.concat(scores, 0).numpy(), has_doc_np)
-        return tf.stack(losses).numpy().mean(axis=0).tolist(), metrics.compute()
+        preds, scores = tf.concat(preds, 0).numpy(), tf.concat(scores, 0).numpy()
+        metrics.update(preds, coords_np, scores, has_doc_np)
+        return tf.stack(losses).numpy().mean(axis=0).tolist(), {**metrics.compute(), "usable_iou": usable_iou(preds, coords_np, scores, has_doc_np)}
 
 
 # ============================================================================
@@ -510,6 +563,16 @@ def load_init_weights(model, args, output_dir):
     print("Loaded init weights (strict)", flush=True)
 
 
+def build_model(args):
+    """The model the arguments describe: every model option of the parser has to arrive here."""
+    return create_model(
+        backbone=args.backbone, alpha=args.alpha, backbone_weights=_normalize_backbone_weights(args.backbone_weights),
+        fpn_ch=args.fpn_ch, simcc_ch=args.simcc_ch, img_size=args.img_size, num_bins=args.num_bins, tau=args.tau,
+        use_gau=args.use_gau, gau_hidden_dim=args.gau_hidden_dim, fc_expansion_dim=args.fc_expansion_dim,
+        score_from=args.score_from, score_ch=args.score_ch,
+    )
+
+
 def main():
     parser = build_parser()
     parser.description = "Training of train_ultra.py with the per-step work moved off Python"
@@ -520,15 +583,19 @@ def main():
                              "0 = all of them (one call per optimizer step). Same result; which is faster depends on the machine")
     parser.add_argument("--jit", action="store_true",
                         help="Compile the step with XLA as one block instead of launching its operations one by one")
+    parser.add_argument("--val_resize", type=str, default="linear", choices=["linear", "nearest"],
+                        help="How the validation images are resized: nearest is what the application does")
     parser.add_argument("--cache_dir", type=str, default=None,
                         help="Folder where the decoded, resized splits are kept, so that later runs skip the JPEG decoding")
-    parser.set_defaults(num_workers=os.cpu_count() or 8)
+    parser.set_defaults(num_workers=CPUS)
     args = parser.parse_args()
 
     if args.download_hf:
         parser.error("use train_ultra.py --download_hf to download the dataset")
     if (args.data_root is None) == (args.hf_dataset is None):
         parser.error("Specify exactly one of --data_root and --hf_dataset")
+    if args.val_resize != "linear" and not (args.hf_dataset and Path(args.hf_dataset).is_dir()):
+        parser.error("--val_resize nearest needs --hf_dataset with a local dataset folder")
     if args.output_dir is None:
         parser.error("--output_dir is required")
     if args.data_root is not None and args.val_split == "validation":
@@ -556,7 +623,7 @@ def main():
                             args.batch_size, training=True, group=loop_group(args), device=device)
     del train_images, train_coords, train_has_doc
     gc.collect()
-    val_images, val_coords, val_has_doc = load_split(args, args.val_split)
+    val_images, val_coords, val_has_doc = load_split(args, args.val_split, resize=args.val_resize)
     n_val = len(val_images)
     val_coords, val_has_doc = val_coords.astype(np.float32), val_has_doc.astype(np.float32)
     val_ds = make_dataset(val_images, val_coords, val_has_doc, args.batch_size, training=False, device=device)
@@ -568,11 +635,7 @@ def main():
 
     # ---------------------------------------------------------------- model
     print("\n" + "=" * 80 + "\nCreating model...\n" + "=" * 80, flush=True)
-    model = create_model(
-        backbone=args.backbone, alpha=args.alpha, backbone_weights=_normalize_backbone_weights(args.backbone_weights),
-        fpn_ch=args.fpn_ch, simcc_ch=args.simcc_ch, img_size=args.img_size, num_bins=args.num_bins, tau=args.tau,
-        use_gau=args.use_gau, gau_hidden_dim=args.gau_hidden_dim, fc_expansion_dim=args.fc_expansion_dim,
-    )
+    model = build_model(args)
     print(f"Parameters: {model.count_params():,}", flush=True)
     if args.init_weights:
         load_init_weights(model, args, output_dir)
@@ -588,6 +651,7 @@ def main():
         label_smoothing=args.label_smoothing, mixup_alpha=args.mixup_alpha,
         rotation_range=args.rotation_range, perspective_intensity=args.perspective_intensity,
     )
+    trainer.hard_weight_on_score = args.hard_mining_score
     loop = FastLoop(model, optimizer, trainer, args, n_train, mixed_precision)
 
     hard_start_epoch = int(args.epochs * args.hard_mining_start)
@@ -646,7 +710,7 @@ def main():
               f"err_max={val_metrics['corner_error_max_px']:.1f}px  err_worst={val_metrics['corner_error_worst_px']:.1f}px", flush=True)
         print(f"           IoU={val_metrics['mean_iou']:.4f}  R@90={val_metrics['recall_90'] * 100:.1f}%  "
               f"R@95={val_metrics['recall_95'] * 100:.1f}%  R@99={val_metrics['recall_99'] * 100:.1f}%  "
-              f"cls_acc={val_metrics['cls_accuracy'] * 100:.1f}%  cls_f1={val_metrics['cls_f1']:.3f}", flush=True)
+              f"cls_acc={val_metrics['cls_accuracy'] * 100:.1f}%  cls_f1={val_metrics['cls_f1']:.3f}  usable_IoU={val_metrics['usable_iou']:.4f}", flush=True)
         if args.hard_mining:
             n_hard, avg_err = loop.hard_stats()
             print(f"           OHEM: {n_hard} hard samples (avg err: {avg_err:.1f}px) "
@@ -656,11 +720,11 @@ def main():
         history["val"].append({**dict(zip(["loss", "loss_simcc", "loss_coord", "loss_score"], val_losses)), **val_metrics,
                                "epoch_time_s": epoch_time, "train_img_per_s": train_rate})
 
-        if val_metrics["mean_iou"] > best_iou:
-            best_iou, best_epoch = val_metrics["mean_iou"], epoch + 1
+        if val_metrics["usable_iou"] > best_iou:              # the best model for the application, not the best corner finder
+            best_iou, best_epoch = val_metrics["usable_iou"], epoch + 1
             no_improve = lr_no_improve = 0
             save_best(loop, model, output_dir)
-            print(f"  * New best IoU: {best_iou:.4f}", flush=True)
+            print(f"  * New best usable IoU: {best_iou:.4f}", flush=True)
         else:
             no_improve += 1
             lr_no_improve += 1
@@ -682,7 +746,7 @@ def main():
     model.save_weights(str(output_dir / "final_model.weights.h5"))
     export_best(model, output_dir)
     print("\n" + "=" * 80 + "\nTraining complete\n" + "=" * 80, flush=True)
-    print(f"Best epoch: {best_epoch} with IoU: {best_iou:.4f}\nOutput: {output_dir}", flush=True)
+    print(f"Best epoch: {best_epoch} with usable IoU: {best_iou:.4f}\nOutput: {output_dir}", flush=True)
 
 
 if __name__ == "__main__":

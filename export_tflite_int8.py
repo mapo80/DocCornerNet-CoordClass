@@ -423,8 +423,9 @@ def create_tflite_inference_model(
             else:
                 coords = coords_decoded
 
-        score = tf.nn.sigmoid(score_logit)
-        out = tf.concat([coords, score], axis=-1)
+        # Keras layers, not TensorFlow functions: Keras 3 does not accept its symbolic tensors in those.
+        score = keras.layers.Activation("sigmoid", name="score")(score_logit)
+        out = keras.layers.Concatenate(axis=-1, name="coords9")([coords, score])
         return keras.Model(inputs=inputs, outputs=out, name="doccornernet_inference")
 
     if fmt == "simcc_logits":
@@ -434,10 +435,10 @@ def create_tflite_inference_model(
         layout = str(simcc_packed_layout).lower().strip()
         if layout == "bins_first":
             # simcc_x/y: [B, num_bins, 4] -> simcc_xy: [B, num_bins, 8]
-            simcc_xy = tf.concat([simcc_x, simcc_y], axis=-1)
+            simcc_xy = keras.layers.Concatenate(axis=-1, name="simcc_xy")([simcc_x, simcc_y])
         elif layout == "8_first":
             # simcc_x/y: [B, 4, num_bins] -> simcc_xy: [B, 8, num_bins]
-            simcc_xy = tf.concat([simcc_x, simcc_y], axis=1)
+            simcc_xy = keras.layers.Concatenate(axis=1, name="simcc_xy")([simcc_x, simcc_y])
         else:
             raise ValueError(f"Unsupported simcc_packed_layout='{simcc_packed_layout}'")
         return keras.Model(
@@ -566,6 +567,8 @@ def main():
         use_gau=use_gau,
         gau_hidden_dim=gau_hidden_dim,
         fc_expansion_dim=fc_expansion_dim,
+        score_from=str(cfg.get("score_from", "c5")),
+        score_ch=int(cfg.get("score_ch", 0)),
     )
     base_model.load_weights(str(weights_path))
     print(f"Loaded weights. Params: {base_model.count_params():,}")
@@ -589,6 +592,8 @@ def main():
         use_gau=use_gau,
         gau_hidden_dim=gau_hidden_dim,
         fc_expansion_dim=fc_expansion_dim,
+        score_from=str(cfg.get("score_from", "c5")),
+        score_ch=int(cfg.get("score_ch", 0)),
         conv1d_as_conv2d=True,
         axis_mean_impl=str(args.axis_mean_impl),
         global_pool_impl=str(args.global_pool_impl),

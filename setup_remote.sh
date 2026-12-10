@@ -1,227 +1,102 @@
-#!/bin/bash
-# =============================================================================
-# DocCornerNet - Remote Machine Setup Script
-# =============================================================================
-# This script sets up a remote machine (e.g., RunPod, Lambda Labs, etc.) for
-# training DocCornerNet models. It handles:
-# - Git clone/pull of the repository
-# - Python dependencies installation
-# - Optional HuggingFace dataset download
+#!/usr/bin/env bash
+# Prepares a rented NVIDIA machine (RunPod and similar: Ubuntu, the NVIDIA driver comes from the host) for a
+# training: the code, a Python environment with the versions the tests ran on, the dataset, and a check that
+# TensorFlow computes on the GPU.
 #
-# Usage:
-#   curl -sSL https://raw.githubusercontent.com/mapo80/DocCornerNet-CoordClass/main/setup_remote.sh | bash
-#   # or
-#   wget -qO- https://raw.githubusercontent.com/mapo80/DocCornerNet-CoordClass/main/setup_remote.sh | bash
-#   # or (after cloning)
-#   bash setup_remote.sh [--download-dataset] [--hf-token TOKEN]
+#   bash setup_remote.sh [work_dir]          work_dir defaults to /workspace
 #
-# Options:
-#   --download-dataset    Download the HuggingFace dataset after setup
-#   --hf-token TOKEN      HuggingFace token for private datasets (optional)
-#   --output-dir DIR      Directory for dataset download (default: ./hf_dataset)
-#   --branch BRANCH       Git branch to checkout (default: main)
-# =============================================================================
+# Leaves in <work_dir>:
+#   DocCornerNet/        the code (branch vnext2); a folder already there is kept as it is
+#   DocCornerDataset/    the dataset, from Hugging Face (public: no token)
+#   env.sh               `source` it before running anything: activates the environment
+# The environment itself goes in /opt/dcn-venv, on the disk of the container: it is local (fast), and it is
+# rebuilt in a few minutes by running this script again after the machine has been stopped.
+#
+# TensorFlow brings its own CUDA and cuDNN as pip packages, so the image needs no CUDA of its own.
+set -euo pipefail
 
-set -e  # Exit on error
+W=${1:-/workspace}
+VENV=/opt/dcn-venv
+REPO_URL=https://github.com/mapo80/DocCornerNet-CoordClass.git
+BRANCH=vnext2
+DATASET=mapo80/DocCornerDataset
+# The versions every test of this branch ran on. TensorFlow 2.17 has packages for Python 3.9 to 3.12.
+# TensorFlow 2.17 needs NumPy 1: pyarrow and OpenCV are held at the last versions known to work with it.
+PACKAGES=("tensorflow[and-cuda]==2.17.1" "keras==3.13.2" "numpy==1.26.4" "pyarrow==23.0.1"
+          "opencv-python-headless==4.11.0.86" pillow tqdm shapely huggingface_hub)
 
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+step() { echo; echo "=== $*"; }
 
-# Default values
-REPO_URL="https://github.com/mapo80/DocCornerNet-CoordClass.git"
-REPO_DIR="/root/DocCornerNet-CoordClass"
-BRANCH="main"
-DOWNLOAD_DATASET=false
-HF_TOKEN=""
-OUTPUT_DIR="./hf_dataset"
-HF_DATASET="mapo80/DocCornerDataset"
+step "Python"
+PY=""
+for candidate in python3.12 python3.11 python3.10 python3; do
+    if command -v "$candidate" >/dev/null && "$candidate" -c 'import sys; sys.exit(not (3, 10) <= sys.version_info[:2] <= (3, 12))'; then
+        PY=$(command -v "$candidate"); break
+    fi
+done
+[ -n "$PY" ] || { echo "No Python between 3.10 and 3.12 found: TensorFlow 2.17 has no package for this machine's Python"; exit 1; }
+echo "$PY: $("$PY" --version)"
 
-# Parse arguments
-while [[ $# -gt 0 ]]; do
-    case $1 in
-        --download-dataset)
-            DOWNLOAD_DATASET=true
-            shift
-            ;;
-        --hf-token)
-            HF_TOKEN="$2"
-            shift 2
-            ;;
-        --output-dir)
-            OUTPUT_DIR="$2"
-            shift 2
-            ;;
-        --branch)
-            BRANCH="$2"
-            shift 2
-            ;;
-        --repo-dir)
-            REPO_DIR="$2"
-            shift 2
-            ;;
-        -h|--help)
-            echo "Usage: $0 [OPTIONS]"
-            echo ""
-            echo "Options:"
-            echo "  --download-dataset    Download the HuggingFace dataset after setup"
-            echo "  --hf-token TOKEN      HuggingFace token for private datasets"
-            echo "  --output-dir DIR      Directory for dataset download (default: ./hf_dataset)"
-            echo "  --branch BRANCH       Git branch to checkout (default: main)"
-            echo "  --repo-dir DIR        Directory for repository (default: /root/DocCornerNet-CoordClass)"
-            echo "  -h, --help            Show this help message"
-            exit 0
-            ;;
-        *)
-            echo -e "${RED}Unknown option: $1${NC}"
-            exit 1
-            ;;
-    esac
+step "Environment in $VENV"
+if [ ! -x "$VENV/bin/python" ]; then
+    "$PY" -m venv "$VENV" 2>/dev/null || {
+        rm -rf "$VENV"                              # Ubuntu ships Python without the venv module
+        apt-get update -qq && apt-get install -y -qq "python$("$PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])')-venv"
+        "$PY" -m venv "$VENV"
+    }
+fi
+"$VENV/bin/pip" install --quiet --upgrade pip
+"$VENV/bin/pip" install --quiet "${PACKAGES[@]}"
+
+mkdir -p "$W"
+# XLA (--jit) looks for the CUDA compiler files next to a system CUDA: here they are inside the pip package.
+NVCC=$("$VENV/bin/python" -c 'import importlib.util, pathlib; s = importlib.util.find_spec("nvidia.cuda_nvcc"); print(pathlib.Path(list(s.submodule_search_locations)[0]) if s else "")')
+{
+    echo "source $VENV/bin/activate"
+    echo "export TF_CPP_MIN_LOG_LEVEL=2"
+    [ -n "$NVCC" ] && echo "export XLA_FLAGS=--xla_gpu_cuda_data_dir=$NVCC"
+} > "$W/env.sh"
+# shellcheck disable=SC1091
+source "$W/env.sh"
+
+step "Code in $W/DocCornerNet"
+if [ -d "$W/DocCornerNet/.git" ]; then
+    git -C "$W/DocCornerNet" pull --ff-only origin "$BRANCH"
+elif [ -d "$W/DocCornerNet" ]; then
+    echo "already there (copied, not cloned): left as it is"
+else
+    git clone --quiet --depth 1 --branch "$BRANCH" "$REPO_URL" "$W/DocCornerNet"
+fi
+
+step "Dataset in $W/DocCornerDataset"
+hf download "$DATASET" --repo-type dataset --local-dir "$W/DocCornerDataset" \
+    --include "*.parquet" --include "*.json" --include "*.jsonl" --include "*.md" --quiet
+for split in train val test test_reviewed val_synth; do
+    shards=$(find "$W/DocCornerDataset/$split" -name '*.parquet' 2>/dev/null | wc -l | tr -d ' ')
+    printf "%-14s %s shard(s)\n" "$split" "$shards"
+    [ "$shards" -gt 0 ] || { echo "the split $split was not downloaded"; exit 1; }
 done
 
-echo -e "${BLUE}========================================${NC}"
-echo -e "${BLUE}DocCornerNet Remote Setup${NC}"
-echo -e "${BLUE}========================================${NC}"
-
-# -----------------------------------------------------------------------------
-# Step 1: Clone or update repository
-# -----------------------------------------------------------------------------
-echo -e "\n${YELLOW}[1/4] Setting up repository...${NC}"
-
-if [ -d "$REPO_DIR/.git" ]; then
-    echo -e "Repository exists, pulling latest changes..."
-    cd "$REPO_DIR"
-    git fetch origin
-    git checkout "$BRANCH"
-    git pull origin "$BRANCH"
-else
-    echo -e "Cloning repository..."
-    git clone --branch "$BRANCH" "$REPO_URL" "$REPO_DIR"
-    cd "$REPO_DIR"
-fi
-
-echo -e "${GREEN}Repository ready at: $REPO_DIR${NC}"
-
-# -----------------------------------------------------------------------------
-# Step 2: Install Python dependencies
-# -----------------------------------------------------------------------------
-echo -e "\n${YELLOW}[2/4] Installing Python dependencies...${NC}"
-
-# Check Python version
-python3 --version || { echo -e "${RED}Python3 not found!${NC}"; exit 1; }
-
-# Upgrade pip
-pip install --upgrade pip
-
-# Core dependencies
-echo -e "Installing core dependencies..."
-pip install \
-    tensorflow[and-cuda] \
-    numpy \
-    pillow \
-    tqdm \
-    opencv-python-headless \
-    shapely
-
-# HuggingFace dependencies (for dataset download)
-echo -e "Installing HuggingFace dependencies..."
-pip install \
-    datasets \
-    huggingface_hub \
-    pyarrow
-
-echo -e "${GREEN}Dependencies installed successfully${NC}"
-
-# -----------------------------------------------------------------------------
-# Step 3: Verify installation
-# -----------------------------------------------------------------------------
-echo -e "\n${YELLOW}[3/4] Verifying installation...${NC}"
-
-python3 -c "
+step "TensorFlow on the GPU"
+python - <<'EOF'
+import sys
+import cv2, numpy, pyarrow.parquet      # fail here, not in the middle of a training, if these do not load together
 import tensorflow as tf
-import numpy as np
-from PIL import Image
-import cv2
+import keras
 
-print(f'TensorFlow: {tf.__version__}')
-print(f'NumPy: {np.__version__}')
-print(f'OpenCV: {cv2.__version__}')
+print(f"TensorFlow {tf.__version__}, Keras {keras.__version__}, Python {sys.version.split()[0]}")
+gpus = tf.config.list_physical_devices("GPU")
+if not gpus:
+    sys.exit("TensorFlow sees no GPU: the training would run on the CPU")
+for gpu in gpus:
+    tf.config.experimental.set_memory_growth(gpu, True)
+    print("GPU:", tf.config.experimental.get_device_details(gpu).get("device_name", gpu.name))
+with tf.device("/GPU:0"):
+    out = tf.nn.conv2d(tf.random.normal([8, 224, 224, 3]), tf.random.normal([3, 3, 3, 16]), 2, "SAME")
+print("convolution computed on", out.device, "->", out.shape)
+EOF
 
-# Check GPU
-gpus = tf.config.list_physical_devices('GPU')
-if gpus:
-    print(f'GPUs available: {len(gpus)}')
-    for gpu in gpus:
-        print(f'  - {gpu.name}')
-else:
-    print('No GPU detected (will use CPU)')
-"
-
-echo -e "${GREEN}Installation verified${NC}"
-
-# -----------------------------------------------------------------------------
-# Step 4: Download dataset (optional)
-# -----------------------------------------------------------------------------
-if [ "$DOWNLOAD_DATASET" = true ]; then
-    echo -e "\n${YELLOW}[4/4] Downloading HuggingFace dataset...${NC}"
-
-    cd "$REPO_DIR"
-
-    # Build download command
-    DOWNLOAD_CMD="python train_ultra.py --hf_dataset $HF_DATASET --download_hf $OUTPUT_DIR"
-
-    if [ -n "$HF_TOKEN" ]; then
-        DOWNLOAD_CMD="$DOWNLOAD_CMD --hf_token $HF_TOKEN"
-    fi
-
-    echo -e "Running: $DOWNLOAD_CMD"
-    eval "$DOWNLOAD_CMD"
-
-    echo -e "${GREEN}Dataset downloaded to: $OUTPUT_DIR${NC}"
-else
-    echo -e "\n${YELLOW}[4/4] Skipping dataset download${NC}"
-    echo -e "To download later, run:"
-    echo -e "  python train_ultra.py --hf_dataset $HF_DATASET --download_hf ./hf_dataset"
-fi
-
-# -----------------------------------------------------------------------------
-# Summary
-# -----------------------------------------------------------------------------
-echo -e "\n${BLUE}========================================${NC}"
-echo -e "${GREEN}Setup complete!${NC}"
-echo -e "${BLUE}========================================${NC}"
-echo -e ""
-echo -e "Repository: $REPO_DIR"
-echo -e ""
-echo -e "${YELLOW}Quick start commands:${NC}"
-echo -e ""
-echo -e "# Download dataset (if not done already)"
-echo -e "python train_ultra.py --hf_dataset mapo80/DocCornerDataset --download_hf ./hf_dataset"
-echo -e ""
-echo -e "# Train mobile model (alpha=0.35, 256px)"
-echo -e "python train_ultra.py \\"
-echo -e "    --hf_dataset ./hf_dataset \\"
-echo -e "    --output_dir ./checkpoints \\"
-echo -e "    --backbone mobilenetv2 \\"
-echo -e "    --alpha 0.35 \\"
-echo -e "    --img_size 256 \\"
-echo -e "    --num_bins 256 \\"
-echo -e "    --batch_size 512 \\"
-echo -e "    --epochs 200"
-echo -e ""
-echo -e "# Train server model (alpha=1.0, 320px)"
-echo -e "python train_ultra.py \\"
-echo -e "    --hf_dataset ./hf_dataset \\"
-echo -e "    --output_dir ./checkpoints \\"
-echo -e "    --backbone mobilenetv2 \\"
-echo -e "    --alpha 1.0 \\"
-echo -e "    --img_size 320 \\"
-echo -e "    --num_bins 320 \\"
-echo -e "    --simcc_ch 128 \\"
-echo -e "    --fpn_ch 48 \\"
-echo -e "    --batch_size 128 \\"
-echo -e "    --epochs 200"
-echo -e ""
+step "Ready"
+echo "source $W/env.sh"
+echo "bash $W/DocCornerNet/bench_speed.sh $W/DocCornerDataset $W/bench        # which training script is fastest on this card"
+echo "bash $W/DocCornerNet/train_recipe.sh $W/DocCornerDataset $W/runs <name>  # the training"
