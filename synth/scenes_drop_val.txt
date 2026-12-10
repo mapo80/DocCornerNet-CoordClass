@@ -1,0 +1,26 @@
+# Scene crops removed by eye (review sheets of 2026-12-10). One file name per line.
+# a face
+card_corner_007093.jpg
+card_corner_007688.jpg
+segment_passport_000051.jpg
+segment_passport_000052.jpg
+# another sheet of paper, printed page or clutter of papers in view
+bienban_000392.jpg
+card_4_class_001053.jpg
+card_corner_005961.jpg
+id_card_skew_000739.jpg
+midv2019_000240.jpg
+midv2019_000800.jpg
+midv2019_001025.jpg
+midv2019_001026.jpg
+midv2019_001247.jpg
+midv2019_001245.jpg
+midv2019_001089.jpg
+midv500_005106.jpg
+midv500_007094.jpg
+# sky or street
+idcard_final_polygon_003922.jpg
+receipt_detection_003497.jpg
+receipt_detection_003382.jpg
+receipt_detection_9exb2_000446.jpg
+receipts_train_000424.jpg
