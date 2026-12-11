@@ -565,7 +565,8 @@ When OHEM is enabled, an additional file is saved:
 
 ```
 checkpoints/experiment_name/
-├── config.json              # Training configuration
+├── config.json              # Training configuration (train_fast.py: plus the record of the run, see Remote Training)
+├── code.diff                # train_fast.py, when the code had uncommitted changes
 ├── history.json             # Training history
 ├── best_model.weights.h5    # Best model weights
 ├── best_model_inference.keras  # Best inference model
@@ -1054,9 +1055,9 @@ source /workspace/env.sh
 # 2. Which training script is fastest on this card (two epochs per variant)
 bash /workspace/DocCornerNet/bench_speed.sh /workspace/DocCornerDataset /workspace/bench
 
-# 3. The training (the recipe is in train_recipe.sh; MODEL=slim for the slim model)
-bash /workspace/DocCornerNet/train_recipe.sh /workspace/DocCornerDataset /workspace/runs my_run 224 \
-    --jit --cache_dir /workspace/cache
+# 3. The training (the whole recipe, --jit and the cache included, is in train_recipe.sh; MODEL=slim for the
+#    slim model, SEED=<n> for another seed, extra train_fast.py options at the end)
+CACHE_DIR=/workspace/cache bash /workspace/DocCornerNet/train_recipe.sh /workspace/DocCornerDataset /workspace/runs my_run 224
 
 # 4. Results, from the local machine
 rsync -az -e "ssh -p <PORT>" root@<HOST>:/workspace/runs/my_run/ ./my_run/
@@ -1064,6 +1065,33 @@ rsync -az -e "ssh -p <PORT>" root@<HOST>:/workspace/runs/my_run/ ./my_run/
 
 `setup_remote.sh` pins the versions the tests ran on (TensorFlow 2.17.1, Keras 3.13.2, NumPy 1.26.4,
 pyarrow 23.0.1, OpenCV 4.11.0.86). TensorFlow brings its own CUDA: the image only needs the driver.
+
+### What a run records, and how far it can be repeated
+
+`train_fast.py` writes to `<output_dir>/<experiment_name>/config.json`, next to every option as resolved
+(the export scripts read them there), a `run` record:
+
+| Key | Content |
+|-----|---------|
+| `run.command`, `run.cwd`, `run.started` | the command line as launched (interpreter included), folder, start time |
+| `run.code` | git commit, `git_dirty`, `git_status`; with uncommitted changes their diff is saved as `code.diff` next to config.json and its SHA-256 is `diff_sha256`. `sources_sha256` hashes the `*.py`/`*.sh` files, for copies without git |
+| `run.environment` | host, OS, Python, TensorFlow, Keras, NumPy, the CUDA and cuDNN TensorFlow was built with, GPU names |
+| `run.data` | dataset folder, a hash of its files (names, sizes, dates), the exclude list (path, number of names, SHA-256) and, per split actually loaded, the rows, the documents and the SHA-256 of the list of file names after the exclusion, in load order |
+
+`--seed` (default 0) seeds Python, NumPy, TensorFlow and Keras before anything random is created: the
+initial weights, the shuffle of every epoch, the augmentation and mixup draws. Hard-sample mining has no
+randomness of its own. On a CPU two runs with the same seed end with the same weights, bit for bit
+(`test_train_record.py`). On an NVIDIA GPU the seed fixes the same things, but the run is not repeatable to
+the bit: cuDNN picks convolution algorithms whose gradients add in a varying order, XLA (`--jit`) and the
+scatter updates of the hard-sample state use atomic additions, and with mixed precision the loss scale
+follows those differences. `tf.config.experimental.enable_op_determinism()` would remove most of this at a
+cost in speed, and is not turned on.
+
+`--exclude_list <file>` (one file name per line) keeps the listed files out of training and validation: they
+are dropped before decoding and before the cache, whose key includes the list, so a cache built with another
+list is not reused. Every name must exist in some split of the dataset (the test and synthetic splits
+included), otherwise the run stops at once and names the missing files. It needs `--hf_dataset` with a local
+dataset folder.
 
 ---
 
@@ -1118,7 +1146,8 @@ Single tensor `[1, 9]`:
 │   ├── ValidationMetrics.update_with_indices()   # Track sample indices
 │   └── ValidationMetrics.compute_with_indices()  # Return per-sample errors
 ├── train_fast.py      # Same training as train_ultra.py with the per-step work on the GPU (use this one)
-├── train_recipe.sh    # One training of the current recipe (MODEL=production or slim)
+├── train_recipe.sh    # One training of the current recipe, every option written out (MODEL=production or slim)
+├── test_train_record.py  # Seed, record of the run in config.json, exclude list (red, then green)
 ├── bench_speed.sh     # Speed of the training scripts on the machine at hand
 ├── train_ultra.py     # Training script with OHEM support
 │   ├── HardSampleTracker        # Hard sample tracking class

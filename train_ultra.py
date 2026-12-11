@@ -340,7 +340,7 @@ def load_single_image(args):
 
 
 def load_dataset_fast(data_root, split, img_size, num_workers=64):
-    """Load dataset using threading - fast and portable."""
+    """Load dataset using threading - fast and portable. Returns images, coords, has_doc and the file names."""
     data_root = Path(data_root)
 
     # Find split file
@@ -368,12 +368,13 @@ def load_dataset_fast(data_root, split, img_size, num_workers=64):
     args_list = [(name, str(data_root), img_size) for name in image_names]
 
     # Load with progress
-    results = []
+    results, names = [], []
     with ThreadPoolExecutor(max_workers=num_workers) as executor:
-        for result in tqdm(executor.map(load_single_image, args_list),
-                          total=n_images, desc=f"Loading {split}", unit="img"):
+        for name, result in zip(image_names, tqdm(executor.map(load_single_image, args_list),
+                                                  total=n_images, desc=f"Loading {split}", unit="img")):
             if result is not None:
                 results.append(result)
+                names.append(name)
 
     load_time = time.time() - start_time
     n_valid = len(results)
@@ -404,7 +405,7 @@ def load_dataset_fast(data_root, split, img_size, num_workers=64):
     print(f"  Time: {load_time:.1f}s load + {stack_time:.1f}s stack = {total_time:.1f}s total", flush=True)
     print(f"  Speed: {n_valid / load_time:.0f} img/s", flush=True)
 
-    return images, coords, has_doc
+    return images, coords, has_doc, names
 
 
 # ============================================================================
@@ -528,7 +529,8 @@ def nearest_resize(rgb, size):
     return rgb[sy][:, sx]
 
 
-def load_dataset_from_parquet(parquet_dir: str, split: str, img_size: int, num_workers: int = 8, resize: str = "linear"):
+def load_dataset_from_parquet(parquet_dir: str, split: str, img_size: int, num_workers: int = 8, resize: str = "linear",
+                              exclude: frozenset = frozenset()):
     """
     Load dataset directly from local Parquet files (no HF caching).
 
@@ -538,11 +540,13 @@ def load_dataset_from_parquet(parquet_dir: str, split: str, img_size: int, num_w
         img_size: Target image size
         num_workers: Number of workers for parallel processing
         resize: "linear" (bilinear) or "nearest" (as the application: see nearest_resize)
+        exclude: file names left out, before any image is decoded
 
     Returns:
         images: np.ndarray [N, H, W, 3] uint8
         coords: np.ndarray [N, 8] float32
         has_doc: np.ndarray [N] float32
+        names: list of the N file names, in the order of the arrays
     """
     import pyarrow.parquet as pq
     import io
@@ -617,6 +621,10 @@ def load_dataset_from_parquet(parquet_dir: str, split: str, img_size: int, num_w
     del tables
     read_time = time.time() - read_start
     print(f"  Parquet read: {read_time:.1f}s", flush=True)
+    if exclude:
+        keep = np.array([name not in exclude for name in combined["filename"].to_pylist()], dtype=bool)
+        print(f"  Left out {int((~keep).sum())} of {len(keep)} rows (exclude list)", flush=True)
+        combined = combined.filter(pa.array(keep))
 
     n_samples = len(combined)
     print(f"  Found {n_samples} samples in {split} split", flush=True)
@@ -626,6 +634,7 @@ def load_dataset_from_parquet(parquet_dir: str, split: str, img_size: int, num_w
     image_col = combined["image"].to_pylist()
     image_bytes_list = [img["bytes"] for img in image_col]
     del image_col
+    names = combined["filename"].to_pylist()
 
     is_negative = combined["is_negative"].to_numpy()
 
@@ -712,10 +721,11 @@ def load_dataset_from_parquet(parquet_dir: str, split: str, img_size: int, num_w
     print(f"  Positive: {n_positive}, Negative: {n_negative}", flush=True)
     print(f"  Speed: {n_samples / load_time:.0f} img/s", flush=True)
 
-    return images, coords, has_doc
+    return images, coords, has_doc, names
 
 
-def load_hf_dataset_to_numpy(hf_dataset: str, split: str, img_size: int, num_workers: int = 64, resize: str = "linear"):
+def load_hf_dataset_to_numpy(hf_dataset: str, split: str, img_size: int, num_workers: int = 64, resize: str = "linear",
+                             exclude: frozenset = frozenset()):
     """
     Load dataset from HuggingFace (Hub or local Parquet files).
 
@@ -725,21 +735,25 @@ def load_hf_dataset_to_numpy(hf_dataset: str, split: str, img_size: int, num_wor
         split: Split name ('train', 'validation', 'test')
         img_size: Target image size
         num_workers: Number of workers for parallel processing
+        exclude: file names left out (local Parquet directory only)
 
     Returns:
         images: np.ndarray [N, H, W, 3] uint8
         coords: np.ndarray [N, 8] float32
         has_doc: np.ndarray [N] float32
+        names: list of the N file names, in the order of the arrays
     """
     # Check if this looks like a local path (contains / or \, or starts with .)
     is_local_path = "/" in hf_dataset or "\\" in hf_dataset or hf_dataset.startswith(".")
     if resize != "linear" and not (is_local_path and Path(hf_dataset).is_dir()):
         raise ValueError("resize='nearest' needs a local dataset folder")
+    if exclude and not (is_local_path and Path(hf_dataset).is_dir()):
+        raise ValueError("an exclude list needs a local dataset folder")
 
     if is_local_path:
         hf_path = Path(hf_dataset)
         if hf_path.exists() and hf_path.is_dir():
-            return load_dataset_from_parquet(str(hf_path), split, img_size, num_workers, resize)
+            return load_dataset_from_parquet(str(hf_path), split, img_size, num_workers, resize, exclude)
         else:
             raise FileNotFoundError(
                 f"Local dataset directory not found: {hf_path.absolute()}\n"
@@ -768,6 +782,7 @@ def load_hf_dataset_to_numpy(hf_dataset: str, split: str, img_size: int, num_wor
     images = np.empty((n_samples, img_size, img_size, 3), dtype=np.uint8)
     coords = np.zeros((n_samples, 8), dtype=np.float32)
     has_doc = np.zeros(n_samples, dtype=np.float32)
+    names = list(hf_ds["filename"])
 
     def process_sample(idx):
         """Process a single sample from HF dataset."""
@@ -820,7 +835,7 @@ def load_hf_dataset_to_numpy(hf_dataset: str, split: str, img_size: int, num_wor
     print(f"  Positive: {n_positive}, Negative: {n_negative}", flush=True)
     print(f"  Speed: {n_samples / load_time:.0f} img/s", flush=True)
 
-    return images, coords, has_doc
+    return images, coords, has_doc, names
 
 
 # ============================================================================
@@ -1690,19 +1705,19 @@ def main():
     if args.hf_dataset:
         # Load from HuggingFace (Hub or local Parquet)
         print(f"Data source: HuggingFace ({args.hf_dataset})", flush=True)
-        train_images, train_coords, train_has_doc = load_hf_dataset_to_numpy(
+        train_images, train_coords, train_has_doc, _ = load_hf_dataset_to_numpy(
             args.hf_dataset, args.train_split, args.img_size, args.num_workers
         )
-        val_images, val_coords, val_has_doc = load_hf_dataset_to_numpy(
+        val_images, val_coords, val_has_doc, _ = load_hf_dataset_to_numpy(
             args.hf_dataset, args.val_split, args.img_size, args.num_workers
         )
     else:
         # Load from local directory
         print(f"Data source: Local ({args.data_root})", flush=True)
-        train_images, train_coords, train_has_doc = load_dataset_fast(
+        train_images, train_coords, train_has_doc, _ = load_dataset_fast(
             args.data_root, args.train_split, args.img_size, args.num_workers
         )
-        val_images, val_coords, val_has_doc = load_dataset_fast(
+        val_images, val_coords, val_has_doc, _ = load_dataset_fast(
             args.data_root, args.val_split, args.img_size, args.num_workers
         )
 

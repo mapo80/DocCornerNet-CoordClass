@@ -23,8 +23,12 @@ Deliberate differences in behaviour:
   - nothing is trained before epoch 1 (train_ultra.py applies one gradient step as compile warmup);
   - with --hard_mining_top_k, every sample tied at the k-th error counts as hard.
 
-Extra options: --log_every, --cache_dir, and two whose best value depends on the GPU (bench_speed.sh
-measures them; the result is the same, test_train_speed.py):
+Every run records in its config.json, next to the options, the command, the code (git commit and the diff
+of uncommitted changes, written to code.diff), the versions of the libraries, the machine and a fingerprint
+of the data it trained on (test_train_record.py).
+
+Extra options: --log_every, --cache_dir, --seed, --exclude_list, and two whose best value depends on the GPU
+(bench_speed.sh measures them; the result is the same, test_train_speed.py):
   --jit                 compile the step with XLA. A step is some 5,000 small operations per batch and
                         10,000 more when the optimizer is applied; compiled, they are one block. On a CPU
                         the compiled step is slower (XLA's CPU convolutions): it is meant for CUDA.
@@ -38,7 +42,11 @@ import gc
 import hashlib
 import json
 import os
+import platform as host_platform
+import shlex
 import shutil
+import socket
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -78,6 +86,7 @@ os.environ.setdefault("TF_GPU_THREAD_MODE", "gpu_private")
 os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")      # leaves room for a second training on the card
 
 import numpy as np
+import pyarrow.parquet as pq
 import tensorflow as tf
 from tensorflow import keras
 from tqdm import tqdm
@@ -147,38 +156,117 @@ def _fingerprint(root: Path) -> str:
     return "|".join(f"{p.relative_to(root)}:{p.stat().st_size}:{int(p.stat().st_mtime)}" for p in files)
 
 
-def load_split(args, split, resize="linear"):
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def names_digest(names) -> str:
+    """Fingerprint of a list of file names, order included (the order of the rows is that of the arrays)."""
+    return sha256("\n".join(names).encode())
+
+
+def read_exclude_list(path, dataset_dir):
     """
-    One split, decoded and resized, as numpy arrays. With --cache_dir the arrays are kept on disk.
+    File names to keep out of training and validation: one per line, blank lines ignored.
+
+    Every name must be a row of some split of the dataset folder (train, val, test, val_synth, ...): a name
+    found nowhere is a list made for another version of the dataset, or a typo, and is refused instead of
+    being ignored without a word.
+    """
+    names = frozenset(line.strip() for line in Path(path).read_text().splitlines() if line.strip())
+    known = set()
+    for shard in sorted(Path(dataset_dir).rglob("*.parquet")):
+        known.update(pq.read_table(shard, columns=["filename"])["filename"].to_pylist())
+    unknown = sorted(names - known)
+    if unknown:
+        shown = ", ".join(unknown[:5]) + (", ..." if len(unknown) > 5 else "")
+        raise ValueError(f"{len(unknown)} of the {len(names)} names in {path} are in no split of {dataset_dir}: {shown}")
+    return names
+
+
+def load_split(args, split, resize="linear", exclude=frozenset()):
+    """
+    One split, decoded and resized, as numpy arrays, and the file names of its rows.
+    With --cache_dir the arrays are kept on disk.
     resize: "linear" (bilinear) or "nearest" (as the application does: train_ultra.nearest_resize).
+    exclude: file names left out (--exclude_list), before decoding and before the cache: a cache built with
+    another list has another key.
     """
     def decode():
         if args.hf_dataset:
-            return load_hf_dataset_to_numpy(args.hf_dataset, split, args.img_size, args.num_workers, resize)
-        if resize != "linear":
-            raise ValueError("resize='nearest' needs --hf_dataset")
+            return load_hf_dataset_to_numpy(args.hf_dataset, split, args.img_size, args.num_workers, resize, exclude)
+        if resize != "linear" or exclude:
+            raise ValueError("resize='nearest' and an exclude list need --hf_dataset")
         return load_dataset_fast(args.data_root, split, args.img_size, args.num_workers)
 
     if not args.cache_dir:
         return decode()
     root = Path(args.hf_dataset or args.data_root)
-    variant = "" if resize == "linear" else f"_{resize}"          # the bilinear cache keeps the name it had
-    key = hashlib.sha1(f"{root.resolve()}|{split}|{args.img_size}|{_fingerprint(root)}".encode()).hexdigest()[:16]
+    variant = "" if resize == "linear" else f"_{resize}"
+    left_out = names_digest(sorted(exclude)) if exclude else ""
+    key = hashlib.sha1(f"{root.resolve()}|{split}|{args.img_size}|{_fingerprint(root)}|{left_out}".encode()).hexdigest()[:16]
     folder = Path(args.cache_dir) / f"{split}_{args.img_size}{variant}_{key}"
-    names = ("images", "coords", "has_doc")
+    parts = ("images", "coords", "has_doc")
     if (folder / "done").exists():
         start = time.time()
         # Mapped, not read: make_dataset copies the images into a tensor, and the file pages can be dropped.
-        arrays = tuple(np.load(folder / f"{n}.npy", mmap_mode="r" if n == "images" else None) for n in names)
+        arrays = tuple(np.load(folder / f"{n}.npy", mmap_mode="r" if n == "images" else None) for n in parts)
+        names = (folder / "names.txt").read_text().splitlines()
         print(f"Loaded {split} from cache {folder} in {time.time() - start:.1f}s ({len(arrays[0])} images)", flush=True)
-        return arrays
-    arrays = decode()
+        return (*arrays, names)
+    *arrays, names = decode()
     folder.mkdir(parents=True, exist_ok=True)
-    for n, a in zip(names, arrays):
+    for n, a in zip(parts, arrays):
         np.save(folder / f"{n}.npy", a)
+    (folder / "names.txt").write_text("\n".join(names) + "\n")
     (folder / "done").touch()
     print(f"Cached {split} in {folder}", flush=True)
-    return arrays
+    return (*arrays, names)
+
+
+# ============================================================================
+# Record of the run
+# ============================================================================
+
+def code_state(folder: Path, output_dir: Path) -> dict:
+    """
+    The code that runs: git commit, and what differs from it. Tracked changes go to output_dir/code.diff
+    (their hash in the record), untracked files are listed by name. Without git (code copied with rsync)
+    only the hash of the sources says which code it was.
+    """
+    sources = sorted(p for pattern in ("*.py", "*.sh") for p in folder.glob(pattern))
+    state = {"folder": str(folder), "sources_sha256": sha256(b"".join(p.name.encode() + b"\0" + p.read_bytes() for p in sources))}
+
+    def git(*command):
+        return subprocess.run(["git", "-C", str(folder), *command], capture_output=True, check=True).stdout
+
+    try:
+        commit = git("rev-parse", "HEAD").decode().strip()
+        status = git("status", "--porcelain").decode().splitlines()
+        diff = git("diff", "HEAD", "--binary")
+    except (OSError, subprocess.CalledProcessError) as exc:
+        stderr = getattr(exc, "stderr", b"") or b""
+        return {**state, "git_commit": None, "git_error": (stderr.decode(errors="replace").strip() or str(exc))[:300]}
+    if diff:
+        (output_dir / "code.diff").write_bytes(diff)
+    return {**state, "git_commit": commit, "git_dirty": bool(status), "git_status": status,
+            "diff_sha256": sha256(diff) if diff else None, "diff_file": "code.diff" if diff else None}
+
+
+def environment(platform: str) -> dict:
+    """Machine and library versions. CUDA and cuDNN are those TensorFlow was built with."""
+    build = tf.sysconfig.get_build_info()
+    gpus = []
+    if platform != "cpu":
+        gpus = [tf.config.experimental.get_device_details(g).get("device_name", g.name) for g in tf.config.list_physical_devices("GPU")]
+    return {"host": socket.gethostname(), "os": host_platform.platform(), "python": sys.version.split()[0],
+            "tensorflow": tf.__version__, "keras": keras.__version__, "numpy": np.__version__,
+            "cuda": build.get("cuda_version"), "cudnn": build.get("cudnn_version"), "gpus": gpus}
+
+
+def write_config(output_dir: Path, config: dict):
+    with open(output_dir / "config.json", "w") as f:
+        json.dump(config, f, indent=2)
 
 
 def usable_iou(pred_coords, gt_coords, scores, has_doc):
@@ -587,6 +675,13 @@ def main():
                         help="How the validation images are resized: nearest is what the application does")
     parser.add_argument("--cache_dir", type=str, default=None,
                         help="Folder where the decoded, resized splits are kept, so that later runs skip the JPEG decoding")
+    parser.add_argument("--seed", type=int, default=0,
+                        help="Seed of the initial weights, of the order of the batches and of the augmentation and mixup "
+                             "draws. On a CPU the same seed gives the same weights; on a GPU some kernels still differ "
+                             "from run to run (see the README)")
+    parser.add_argument("--exclude_list", type=str, default=None,
+                        help="Text file of file names (one per line) kept out of training and validation, e.g. a "
+                             "control set and its relatives. Every name must exist in some split of the dataset")
     parser.set_defaults(num_workers=CPUS)
     args = parser.parse_args()
 
@@ -594,37 +689,60 @@ def main():
         parser.error("use train_ultra.py --download_hf to download the dataset")
     if (args.data_root is None) == (args.hf_dataset is None):
         parser.error("Specify exactly one of --data_root and --hf_dataset")
-    if args.val_resize != "linear" and not (args.hf_dataset and Path(args.hf_dataset).is_dir()):
+    local_dataset = bool(args.hf_dataset and Path(args.hf_dataset).is_dir())
+    if args.val_resize != "linear" and not local_dataset:
         parser.error("--val_resize nearest needs --hf_dataset with a local dataset folder")
+    if args.exclude_list and not local_dataset:
+        parser.error("--exclude_list needs --hf_dataset with a local dataset folder")
     if args.output_dir is None:
         parser.error("--output_dir is required")
     if args.data_root is not None and args.val_split == "validation":
         args.val_split = "val"
+    exclude = frozenset()
+    if args.exclude_list:
+        try:
+            exclude = read_exclude_list(args.exclude_list, args.hf_dataset)
+        except ValueError as exc:
+            parser.error(f"--exclude_list: {exc}")
 
+    command = shlex.join([sys.executable, *sys.argv])
     platform = setup_platform()
     if args.jit and platform == "mps":
         parser.error("--jit is not available on the Apple GPU: its Metal driver has no XLA (use it on CUDA or CPU)")
     mixed_precision = platform == "cuda"
+    keras.utils.set_random_seed(args.seed)          # Python, NumPy, TensorFlow and Keras: before any weight or dataset exists
 
     name = args.experiment_name or f"{args.backbone}_{args.img_size}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     output_dir = Path(args.output_dir) / name
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"Output: {output_dir}", flush=True)
-    with open(output_dir / "config.json", "w") as f:
-        json.dump({**vars(args), "platform": platform, "mixed_precision": mixed_precision, "script": "train_fast.py"}, f, indent=2)
+    # The options at the top level (the export scripts read them there), the rest of the record under "run".
+    dataset = str(Path(args.hf_dataset or args.data_root).resolve()) if (local_dataset or args.data_root) else args.hf_dataset
+    run = {"command": command, "cwd": os.getcwd(), "started": datetime.now().astimezone().isoformat(timespec="seconds"),
+           "code": code_state(Path(__file__).resolve().parent, output_dir), "environment": environment(platform),
+           "data": {"dataset": dataset, "dataset_files_sha1": hashlib.sha1(_fingerprint(Path(dataset)).encode()).hexdigest(),
+                    "exclude_list": None if not args.exclude_list else {
+                        "path": str(Path(args.exclude_list).resolve()), "names": len(exclude),
+                        "sha256": sha256(Path(args.exclude_list).read_bytes())},
+                    "splits": {}}}
+    config = {**vars(args), "platform": platform, "mixed_precision": mixed_precision, "script": "train_fast.py", "run": run}
+    write_config(output_dir, config)
 
     # ---------------------------------------------------------------- data
     print("\n" + "=" * 80 + "\nLoading datasets...\n" + "=" * 80, flush=True)
     # One split at a time: building the dataset copies the images once, so the numpy copy is freed first.
-    train_images, train_coords, train_has_doc = load_split(args, args.train_split)
+    train_images, train_coords, train_has_doc, train_names = load_split(args, args.train_split, exclude=exclude)
     n_train = len(train_images)
+    run["data"]["splits"][args.train_split] = {"rows": n_train, "documents": int(np.sum(train_has_doc)), "names_sha256": names_digest(train_names)}
     device = "/GPU:0" if platform == "cuda" else None
     train_ds = make_dataset(train_images, train_coords.astype(np.float32), train_has_doc.astype(np.float32),
                             args.batch_size, training=True, group=loop_group(args), device=device)
     del train_images, train_coords, train_has_doc
     gc.collect()
-    val_images, val_coords, val_has_doc = load_split(args, args.val_split, resize=args.val_resize)
+    val_images, val_coords, val_has_doc, val_names = load_split(args, args.val_split, resize=args.val_resize, exclude=exclude)
     n_val = len(val_images)
+    run["data"]["splits"][args.val_split] = {"rows": n_val, "documents": int(np.sum(val_has_doc)), "names_sha256": names_digest(val_names)}
+    write_config(output_dir, config)
     val_coords, val_has_doc = val_coords.astype(np.float32), val_has_doc.astype(np.float32)
     val_ds = make_dataset(val_images, val_coords, val_has_doc, args.batch_size, training=False, device=device)
     del val_images
