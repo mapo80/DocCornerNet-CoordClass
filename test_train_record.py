@@ -1,6 +1,7 @@
 """
 What a run of train_fast.py must leave behind to be traced and repeated, written before the code that does it
-(red, then green): the seed decides the weights, config.json records the run, an exclude list keeps files out.
+(red, then green): the seed decides the weights, config.json records the run, lists of file names decide the
+training and validation rows (picked from the folders train, val or validation, and val_synth).
 
 Each test runs train_fast.py, in this process and on CPU, on a dataset of a few dozen generated images built in
 a temporary folder. About three minutes.
@@ -37,7 +38,7 @@ import train_fast as F
 HERE = Path(__file__).resolve().parent
 TMP = Path(tempfile.mkdtemp(prefix="test_train_record_"))
 DATASET = TMP / "dataset"
-SPLITS = {"train": 48, "val": 16, "test": 8}
+SPLITS = {"train": 48, "val": 16, "val_synth": 8, "test": 8}
 RECIPE = ["--backbone", "mobilenetv2", "--alpha", "0.35", "--backbone_weights", "none", "--img_size", "64",
           "--num_bins", "64", "--fpn_ch", "16", "--simcc_ch", "32", "--batch_size", "8", "--accumulation_steps", "2",
           "--warmup_epochs", "1", "--augment", "--rotation_range", "10", "--perspective_intensity", "0.03",
@@ -68,9 +69,9 @@ def build_dataset():
         pq.write_table(pa.table(rows), DATASET / split / "data-00000.parquet")
 
 
-def train(name, *extra, epochs=1):
+def train(name, *extra, epochs=1, dataset=DATASET):
     """train_fast.py with the recipe above; returns the run folder. Raises SystemExit if the command line is refused."""
-    argv = ["train_fast.py", "--hf_dataset", str(DATASET), "--output_dir", str(TMP / "runs"), "--experiment_name", name,
+    argv = ["train_fast.py", "--hf_dataset", str(dataset), "--output_dir", str(TMP / "runs"), "--experiment_name", name,
             "--epochs", str(epochs), *RECIPE, *extra]
     keras.backend.clear_session()                       # the same layer names in every run of this process
     saved = sys.argv
@@ -121,7 +122,7 @@ def test_2_config_records_the_run():
         run_dir = train("seed7_a", "--seed", "7")
     config = json.loads((run_dir / "config.json").read_text())
     missing = [a.dest for a in F.build_parser()._actions if a.dest != "help" and a.dest not in config]
-    missing += [k for k in ("seed", "exclude_list", "jit", "val_resize", "cache_dir") if k not in config]
+    missing += [k for k in ("seed", "train_list", "val_list", "jit", "val_resize", "cache_dir") if k not in config]
     assert not missing, f"options missing from config.json: {missing}"
     assert config["seed"] == 7, f"seed recorded as {config['seed']}"
     run = config.get("run")
@@ -144,52 +145,121 @@ def test_2_config_records_the_run():
     splits = run["data"]["splits"]
     for split in ("train", "val"):
         assert splits[split]["rows"] == SPLITS[split] and splits[split]["names_sha256"] == digest(names(split)), (split, splits[split])
-    assert run["data"]["exclude_list"] is None
+    assert run["data"]["lists"] is None, run["data"]["lists"]
     return (f"commit {code['git_commit'][:8]} dirty={code['git_dirty']}, TF {env['tensorflow']} on {env['host']}, "
             f"train {splits['train']['rows']} rows {splits['train']['names_sha256'][:12]}")
 
 
-def test_3_exclude_list_respected_and_in_the_cache_key():
-    """The listed files are not trained or validated on, the record says so, and the cache has another key."""
-    left_train, left_val = names("train")[3:8], names("val")[:2]
-    listed = left_train + left_val + names("test")[:1]             # a test name: known, nothing to leave out
-    exclude = TMP / "exclude.txt"
-    exclude.write_text("\n".join(listed) + "\n")
-    cache = TMP / "cache"
-    plain = json.loads((train("cache_plain", "--cache_dir", str(cache)) / "config.json").read_text())
-    folders_plain = sorted(p.name for p in cache.iterdir())
-    listed_run = json.loads((train("cache_listed", "--cache_dir", str(cache), "--exclude_list", str(exclude)) / "config.json").read_text())
-    folders = sorted(p.name for p in cache.iterdir())
-    again = json.loads((train("cache_listed_again", "--cache_dir", str(cache), "--exclude_list", str(exclude)) / "config.json").read_text())
-
-    data = listed_run["run"]["data"]
-    assert data["splits"]["train"] == {"rows": SPLITS["train"] - 5, "documents": data["splits"]["train"]["documents"],
-                                       "names_sha256": digest(names("train", left_train))}, data["splits"]["train"]
-    assert data["splits"]["val"]["rows"] == SPLITS["val"] - 2 and data["splits"]["val"]["names_sha256"] == digest(names("val", left_val))
-    assert data["exclude_list"]["names"] == len(listed) and data["exclude_list"]["sha256"] == hashlib.sha256(exclude.read_bytes()).hexdigest()
-    assert plain["run"]["data"]["splits"]["train"]["rows"] == SPLITS["train"]
-    assert len(folders_plain) == 2 and len(folders) == 4, f"cache folders: without the list {folders_plain}, with it {folders}"
-    assert sorted(p.name for p in cache.iterdir()) == folders, "the run with the same list built a new cache"
-    assert again["run"]["data"]["splits"] == data["splits"], "the cached split differs from the decoded one"
-    return f"train {SPLITS['train']} -> {data['splits']['train']['rows']}, val {SPLITS['val']} -> {data['splits']['val']['rows']}; cache folders {folders}"
+def negative(name):
+    return int(re.search(r"_(\d+)\.jpg$", name).group(1)) % 6 == 5        # as build_dataset makes them
 
 
-def test_4_unknown_name_refused():
-    """A name that is in no split of the dataset stops the run before anything is loaded, and is named."""
-    exclude = TMP / "exclude_unknown.txt"
-    exclude.write_text(names("train")[0] + "\nnot_in_the_dataset_000001.jpg\n")
+def dataset_order(listed):
+    """The listed names in the order of the dataset: folders train, val, val_synth, then the rows of each."""
+    listed = set(listed)
+    return [n for split in ("train", "val", "val_synth") for n in names(split) if n in listed]
+
+
+def refused(name, *extra):
+    """The message with which train_fast.py refuses the command line (the run must not start)."""
     err = io.StringIO()
     try:
         with contextlib.redirect_stderr(err):
-            train("unknown", "--exclude_list", str(exclude))
+            train(name, *extra)
     except SystemExit as exc:
         assert exc.code != 0, "exit code 0"
     else:
-        raise AssertionError("the run went ahead with an unknown name in the exclude list")
-    message = err.getvalue().strip().splitlines()[-1]
-    assert "not_in_the_dataset_000001.jpg" in message and "exclude_list" in message, f"message: {message}"
-    assert not (TMP / "runs" / "unknown").exists(), "the run folder was created"
+        raise AssertionError("the run went ahead")
+    assert not (TMP / "runs" / name).exists(), "the run folder was created"
+    return err.getvalue().strip().splitlines()[-1]
+
+
+def test_3_lists_pick_rows_from_train_val_val_synth():
+    """
+    --train_list/--val_list: exactly the listed rows, taken from the folders train, val and val_synth, in the
+    order of the dataset whatever the order of the file; no other image is decoded; the record names the lists;
+    the cache has another key, and is reused by the same lists.
+    """
+    import cv2
+    train_names = names("train")[5:40] + names("val")[:6] + names("val_synth")[:3]
+    val_names = names("train")[2:5] + names("val")[6:] + names("val_synth")[3:7]          # 13 rows in no list
+    train_list, val_list = TMP / "train_list.txt", TMP / "val_list.txt"
+    train_list.write_text("\n".join(reversed(train_names)) + "\n")
+    val_list.write_text("\n".join(val_names) + "\n\n")
+    cache = TMP / "cache"
+    plain = json.loads((train("cache_plain", "--cache_dir", str(cache)) / "config.json").read_text())
+    folders_plain = sorted(p.name for p in cache.iterdir())
+
+    decoded, imdecode = [], cv2.imdecode
+    cv2.imdecode = lambda *a, **k: (decoded.append(1), imdecode(*a, **k))[1]
+    try:
+        listed = json.loads((train("cache_listed", "--cache_dir", str(cache), "--train_list", str(train_list),
+                                   "--val_list", str(val_list)) / "config.json").read_text())
+    finally:
+        cv2.imdecode = imdecode
+    folders = sorted(p.name for p in cache.iterdir())
+    again = json.loads((train("cache_listed_again", "--cache_dir", str(cache), "--train_list", str(train_list),
+                              "--val_list", str(val_list)) / "config.json").read_text())
+
+    data = listed["run"]["data"]
+    for role, chosen, path in (("train", train_names, train_list), ("val", val_names, val_list)):
+        expected = {"rows": len(chosen), "documents": sum(not negative(n) for n in chosen),
+                    "names_sha256": digest(dataset_order(chosen))}
+        got = {k: data["splits"][role][k] for k in expected}
+        assert got == expected, f"{role}: {got} against {expected}"
+        assert data["lists"][role] == {"path": str(path.resolve()), "names": len(chosen),
+                                       "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}, data["lists"][role]
+    assert len(decoded) == len(train_names) + len(val_names), f"{len(decoded)} images decoded for {len(train_names) + len(val_names)} listed rows"
+    assert plain["run"]["data"]["splits"]["train"]["rows"] == SPLITS["train"]
+    assert len(folders_plain) == 2 and len(folders) == 4, f"cache folders: without lists {folders_plain}, with them {folders}"
+    assert sorted(p.name for p in cache.iterdir()) == folders, "the run with the same lists built a new cache"
+    assert again["run"]["data"]["splits"] == data["splits"], "the cached rows differ from the decoded ones"
+    return (f"train {len(train_names)} rows from 3 folders, val {len(val_names)}, {len(decoded)} images decoded; "
+            f"cache folders {folders}")
+
+
+def test_4_names_outside_train_val_val_synth_refused():
+    """A name of the test, or of no folder, stops the run before anything is loaded, and is named."""
+    train_list, val_list = TMP / "train_bad.txt", TMP / "val_ok.txt"
+    train_list.write_text("\n".join(names("train")[:10] + names("test")[:1] + ["not_in_the_dataset_000001.jpg"]) + "\n")
+    val_list.write_text("\n".join(names("val")) + "\n")
+    message = refused("unknown", "--train_list", str(train_list), "--val_list", str(val_list))
+    assert "--train_list" in message and "not_in_the_dataset_000001.jpg" in message and names("test")[0] in message, message
     return message
+
+
+def test_5_overlapping_or_lone_list_refused():
+    """A name in both lists is refused, and named; so is a name twice in a list; one list without the other is refused."""
+    train_list, val_list = TMP / "train_overlap.txt", TMP / "val_overlap.txt"
+    train_list.write_text("\n".join(names("train")) + "\n")
+    val_list.write_text("\n".join(names("val") + names("train")[7:8]) + "\n")
+    both = refused("overlap", "--train_list", str(train_list), "--val_list", str(val_list))
+    assert names("train")[7] in both and "--val_list" in both, both
+    repeated_list, val_only = TMP / "train_repeated.txt", TMP / "val_only.txt"
+    repeated_list.write_text("\n".join(names("train") + names("train")[3:4]) + "\n")
+    val_only.write_text("\n".join(names("val")) + "\n")
+    repeated = refused("repeated", "--train_list", str(repeated_list), "--val_list", str(val_only))
+    assert "--train_list" in repeated and names("train")[3] in repeated, repeated
+    lone = refused("lone", "--train_list", str(train_list))
+    assert "--train_list" in lone and "--val_list" in lone, lone
+    return f"{both} / {repeated} / {lone}"
+
+
+def test_6_lists_read_a_validation_folder():
+    """The Hugging Face layout names the validation folder "validation": the lists take their rows from it too."""
+    hf_layout = TMP / "dataset_hf"
+    shutil.copytree(DATASET, hf_layout)
+    (hf_layout / "val").rename(hf_layout / "validation")
+    train_names = names("train")[:30] + names("val")[:4]
+    val_names = names("val")[4:12] + names("val_synth")[:2]
+    train_list, val_list = TMP / "train_hf.txt", TMP / "val_hf.txt"
+    train_list.write_text("\n".join(train_names) + "\n")
+    val_list.write_text("\n".join(val_names) + "\n")
+    splits = json.loads((train("hf_layout", "--train_list", str(train_list), "--val_list", str(val_list),
+                               dataset=hf_layout) / "config.json").read_text())["run"]["data"]["splits"]
+    got = {role: splits[role]["rows"] for role in ("train", "val")}
+    assert got == {"train": len(train_names), "val": len(val_names)}, got
+    return f"train {got['train']} rows, val {got['val']} rows, the val rows from the folder validation"
 
 
 if __name__ == "__main__":

@@ -27,7 +27,11 @@ Every run records in its config.json, next to the options, the command, the code
 of uncommitted changes, written to code.diff), the versions of the libraries, the machine and a fingerprint
 of the data it trained on (test_train_record.py).
 
-Extra options: --log_every, --cache_dir, --seed, --exclude_list, and two whose best value depends on the GPU
+--train_list/--val_list train and validate on the rows named in two text files, taken from the folders train,
+val (validation) and val_synth of the dataset (the split lists of splits/, e.g. splits/v2_1), instead of the
+split folders.
+
+Extra options: --log_every, --cache_dir, --seed, --train_list, --val_list, and two whose best value depends on the GPU
 (bench_speed.sh measures them; the result is the same, test_train_speed.py):
   --jit                 compile the step with XLA. A step is some 5,000 small operations per batch and
                         10,000 more when the optimizer is applied; compiled, they are one block. On a CPU
@@ -49,6 +53,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -165,63 +170,84 @@ def names_digest(names) -> str:
     return sha256("\n".join(names).encode())
 
 
-def read_exclude_list(path, dataset_dir):
-    """
-    File names to keep out of training and validation: one per line, blank lines ignored.
+# Where the rows of --train_list and --val_list are taken from: the folders of these names that the dataset has
+# (the validation folder is "val" in the local datasets, "validation" in the Hugging Face layout).
+LIST_FOLDERS = ("train", "val", "validation", "val_synth")
 
-    Every name must be a row of some split of the dataset folder (train, val, test, val_synth, ...): a name
-    found nowhere is a list made for another version of the dataset, or a typo, and is refused instead of
-    being ignored without a word.
+
+def list_folders(dataset_dir):
+    return tuple(f for f in LIST_FOLDERS if (Path(dataset_dir) / f).is_dir())
+
+
+def read_name_lists(train_path, val_path, dataset_dir):
     """
-    names = frozenset(line.strip() for line in Path(path).read_text().splitlines() if line.strip())
+    The file names of --train_list and --val_list: one per line, blank lines ignored, order irrelevant.
+
+    Every name must be a row of the folders train, val (validation) or val_synth of the dataset: a test image, a list made
+    for another version of the dataset or a typo are refused, not ignored. A name twice in a list, or in both
+    lists, is refused too. Only the file name column of the shards is read.
+    """
     known = set()
-    for shard in sorted(Path(dataset_dir).rglob("*.parquet")):
-        known.update(pq.read_table(shard, columns=["filename"])["filename"].to_pylist())
-    unknown = sorted(names - known)
-    if unknown:
-        shown = ", ".join(unknown[:5]) + (", ..." if len(unknown) > 5 else "")
-        raise ValueError(f"{len(unknown)} of the {len(names)} names in {path} are in no split of {dataset_dir}: {shown}")
-    return names
+    for folder in list_folders(dataset_dir):
+        for shard in sorted((Path(dataset_dir) / folder).glob("*.parquet")):
+            known.update(pq.read_table(shard, columns=["filename"])["filename"].to_pylist())
+    lists = {}
+    for option, path in (("--train_list", train_path), ("--val_list", val_path)):
+        names = [line.strip() for line in Path(path).read_text().splitlines() if line.strip()]
+        twice = sorted(n for n, count in Counter(names).items() if count > 1)
+        unknown = sorted(set(names) - known)
+        if twice:
+            raise ValueError(f"{option}: {len(twice)} names are listed more than once in {path}: {', '.join(twice[:5])}")
+        if unknown:
+            shown = ", ".join(unknown[:5]) + (", ..." if len(unknown) > 5 else "")
+            raise ValueError(f"{option}: {len(unknown)} of the {len(names)} names in {path} are not rows of "
+                             f"{'/'.join(list_folders(dataset_dir))} of {dataset_dir}: {shown}")
+        lists[option] = frozenset(names)
+    both = sorted(lists["--train_list"] & lists["--val_list"])
+    if both:
+        raise ValueError(f"{len(both)} names are in --train_list and in --val_list: {', '.join(both[:5])}")
+    return lists["--train_list"], lists["--val_list"]
 
 
-def load_split(args, split, resize="linear", exclude=frozenset()):
+def load_split(args, role, split, resize="linear", names=None):
     """
-    One split, decoded and resized, as numpy arrays, and the file names of its rows.
-    With --cache_dir the arrays are kept on disk.
+    The rows of one role ("train", "val"), decoded and resized, as numpy arrays, and their file names: the
+    split folder `split`, or with `names` (--train_list/--val_list) exactly those rows of the folders
+    train, val (validation) and val_synth, in the order of the dataset. Rows not listed are dropped as each shard is read,
+    before decoding. With --cache_dir the arrays are kept on disk, under a key that includes the list.
     resize: "linear" (bilinear) or "nearest" (as the application does: train_ultra.nearest_resize).
-    exclude: file names left out (--exclude_list), before decoding and before the cache: a cache built with
-    another list has another key.
     """
     def decode():
         if args.hf_dataset:
-            return load_hf_dataset_to_numpy(args.hf_dataset, split, args.img_size, args.num_workers, resize, exclude)
-        if resize != "linear" or exclude:
-            raise ValueError("resize='nearest' and an exclude list need --hf_dataset")
+            source = split if names is None else list_folders(args.hf_dataset)
+            return load_hf_dataset_to_numpy(args.hf_dataset, source, args.img_size, args.num_workers, resize, names)
+        if resize != "linear" or names is not None:
+            raise ValueError("resize='nearest' and lists of file names need --hf_dataset")
         return load_dataset_fast(args.data_root, split, args.img_size, args.num_workers)
 
     if not args.cache_dir:
         return decode()
     root = Path(args.hf_dataset or args.data_root)
     variant = "" if resize == "linear" else f"_{resize}"
-    left_out = names_digest(sorted(exclude)) if exclude else ""
-    key = hashlib.sha1(f"{root.resolve()}|{split}|{args.img_size}|{_fingerprint(root)}|{left_out}".encode()).hexdigest()[:16]
-    folder = Path(args.cache_dir) / f"{split}_{args.img_size}{variant}_{key}"
+    label, listed = (split, "") if names is None else (f"{role}_list", names_digest(sorted(names)))
+    key = hashlib.sha1(f"{root.resolve()}|{label}|{args.img_size}|{_fingerprint(root)}|{listed}".encode()).hexdigest()[:16]
+    folder = Path(args.cache_dir) / f"{label}_{args.img_size}{variant}_{key}"
     parts = ("images", "coords", "has_doc")
     if (folder / "done").exists():
         start = time.time()
         # Mapped, not read: make_dataset copies the images into a tensor, and the file pages can be dropped.
         arrays = tuple(np.load(folder / f"{n}.npy", mmap_mode="r" if n == "images" else None) for n in parts)
-        names = (folder / "names.txt").read_text().splitlines()
-        print(f"Loaded {split} from cache {folder} in {time.time() - start:.1f}s ({len(arrays[0])} images)", flush=True)
-        return (*arrays, names)
-    *arrays, names = decode()
+        loaded = (folder / "names.txt").read_text().splitlines()
+        print(f"Loaded {label} from cache {folder} in {time.time() - start:.1f}s ({len(arrays[0])} images)", flush=True)
+        return (*arrays, loaded)
+    *arrays, loaded = decode()
     folder.mkdir(parents=True, exist_ok=True)
     for n, a in zip(parts, arrays):
         np.save(folder / f"{n}.npy", a)
-    (folder / "names.txt").write_text("\n".join(names) + "\n")
+    (folder / "names.txt").write_text("\n".join(loaded) + "\n")
     (folder / "done").touch()
-    print(f"Cached {split} in {folder}", flush=True)
-    return (*arrays, names)
+    print(f"Cached {label} in {folder}", flush=True)
+    return (*arrays, loaded)
 
 
 # ============================================================================
@@ -679,9 +705,12 @@ def main():
                         help="Seed of the initial weights, of the order of the batches and of the augmentation and mixup "
                              "draws. On a CPU the same seed gives the same weights; on a GPU some kernels still differ "
                              "from run to run (see the README)")
-    parser.add_argument("--exclude_list", type=str, default=None,
-                        help="Text file of file names (one per line) kept out of training and validation, e.g. a "
-                             "control set and its relatives. Every name must exist in some split of the dataset")
+    parser.add_argument("--train_list", type=str, default=None,
+                        help="Text file of file names (one per line): train on exactly these rows, taken from the "
+                             "folders train, val (validation) and val_synth of --hf_dataset, instead of --train_split. "
+                             "With --val_list")
+    parser.add_argument("--val_list", type=str, default=None,
+                        help="The same for validation, instead of --val_split. No name may be in both lists")
     parser.set_defaults(num_workers=CPUS)
     args = parser.parse_args()
 
@@ -692,18 +721,20 @@ def main():
     local_dataset = bool(args.hf_dataset and Path(args.hf_dataset).is_dir())
     if args.val_resize != "linear" and not local_dataset:
         parser.error("--val_resize nearest needs --hf_dataset with a local dataset folder")
-    if args.exclude_list and not local_dataset:
-        parser.error("--exclude_list needs --hf_dataset with a local dataset folder")
+    if (args.train_list is None) != (args.val_list is None):
+        parser.error("--train_list and --val_list go together (one list without the other would mix a list and a split)")
+    if args.train_list and not local_dataset:
+        parser.error("--train_list and --val_list need --hf_dataset with a local dataset folder")
     if args.output_dir is None:
         parser.error("--output_dir is required")
     if args.data_root is not None and args.val_split == "validation":
         args.val_split = "val"
-    exclude = frozenset()
-    if args.exclude_list:
+    train_names = val_names = None
+    if args.train_list:
         try:
-            exclude = read_exclude_list(args.exclude_list, args.hf_dataset)
+            train_names, val_names = read_name_lists(args.train_list, args.val_list, args.hf_dataset)
         except ValueError as exc:
-            parser.error(f"--exclude_list: {exc}")
+            parser.error(str(exc))
 
     command = shlex.join([sys.executable, *sys.argv])
     platform = setup_platform()
@@ -721,9 +752,9 @@ def main():
     run = {"command": command, "cwd": os.getcwd(), "started": datetime.now().astimezone().isoformat(timespec="seconds"),
            "code": code_state(Path(__file__).resolve().parent, output_dir), "environment": environment(platform),
            "data": {"dataset": dataset, "dataset_files_sha1": hashlib.sha1(_fingerprint(Path(dataset)).encode()).hexdigest(),
-                    "exclude_list": None if not args.exclude_list else {
-                        "path": str(Path(args.exclude_list).resolve()), "names": len(exclude),
-                        "sha256": sha256(Path(args.exclude_list).read_bytes())},
+                    "lists": None if not args.train_list else {
+                        role: {"path": str(Path(path).resolve()), "names": len(listed), "sha256": sha256(Path(path).read_bytes())}
+                        for role, path, listed in (("train", args.train_list, train_names), ("val", args.val_list, val_names))},
                     "splits": {}}}
     config = {**vars(args), "platform": platform, "mixed_precision": mixed_precision, "script": "train_fast.py", "run": run}
     write_config(output_dir, config)
@@ -731,17 +762,20 @@ def main():
     # ---------------------------------------------------------------- data
     print("\n" + "=" * 80 + "\nLoading datasets...\n" + "=" * 80, flush=True)
     # One split at a time: building the dataset copies the images once, so the numpy copy is freed first.
-    train_images, train_coords, train_has_doc, train_names = load_split(args, args.train_split, exclude=exclude)
+    # run.data.splits: per role, where the rows come from and the hash of their names in the order of the arrays
+    train_images, train_coords, train_has_doc, loaded = load_split(args, "train", args.train_split, names=train_names)
     n_train = len(train_images)
-    run["data"]["splits"][args.train_split] = {"rows": n_train, "documents": int(np.sum(train_has_doc)), "names_sha256": names_digest(train_names)}
+    run["data"]["splits"]["train"] = {"from": f"list {args.train_list}" if args.train_list else f"split {args.train_split}", "rows": n_train,
+                                      "documents": int(np.sum(train_has_doc)), "names_sha256": names_digest(loaded)}
     device = "/GPU:0" if platform == "cuda" else None
     train_ds = make_dataset(train_images, train_coords.astype(np.float32), train_has_doc.astype(np.float32),
                             args.batch_size, training=True, group=loop_group(args), device=device)
     del train_images, train_coords, train_has_doc
     gc.collect()
-    val_images, val_coords, val_has_doc, val_names = load_split(args, args.val_split, resize=args.val_resize, exclude=exclude)
+    val_images, val_coords, val_has_doc, loaded = load_split(args, "val", args.val_split, resize=args.val_resize, names=val_names)
     n_val = len(val_images)
-    run["data"]["splits"][args.val_split] = {"rows": n_val, "documents": int(np.sum(val_has_doc)), "names_sha256": names_digest(val_names)}
+    run["data"]["splits"]["val"] = {"from": f"list {args.val_list}" if args.val_list else f"split {args.val_split}", "rows": n_val,
+                                    "documents": int(np.sum(val_has_doc)), "names_sha256": names_digest(loaded)}
     write_config(output_dir, config)
     val_coords, val_has_doc = val_coords.astype(np.float32), val_has_doc.astype(np.float32)
     val_ds = make_dataset(val_images, val_coords, val_has_doc, args.batch_size, training=False, device=device)

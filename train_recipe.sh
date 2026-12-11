@@ -8,8 +8,11 @@
 #   MODEL=production (default) or slim: slim has no GAU and no FC expansion, and its backbone ends at
 #   stride 16; the document-presence output reads that level through a small block of its own. About 37%
 #   of the weights.
+#   SPLITS=v2_1 (default): train and validation are the lists splits/v2_1/train.txt and val.txt (whole groups
+#   of related images, no copy of a validation image in training; see splits/v2_1/README.md). SPLITS=original:
+#   the folders train and val of the dataset, as the production run v2_recipe_224_r2 was trained.
 #   SEED (default 0), CACHE_DIR (default <output_dir>/cache).
-#   The remaining arguments go to train_fast.py and win over the recipe, e.g. --exclude_list control_exclude.txt
+#   The remaining arguments go to train_fast.py and win over the recipe.
 #
 # Every option that decides the result is written out, defaults included, as in the config.json of the
 # production run (v2_recipe_224_r2, A40). Not passed: --num_workers (loading speed only; it was 8 there) and
@@ -18,7 +21,7 @@
 # from was not recorded: here the backbone starts from the ImageNet weights. The log goes to
 # <output_dir>/<experiment_name>.log as well as to the terminal.
 set -euo pipefail
-[ $# -ge 3 ] || { sed -n '2,18p' "$0"; exit 1; }
+[ $# -ge 3 ] || { sed -n '2,22p' "$0"; exit 1; }
 DS=$1; OUT=$2; NAME=$3; shift 3
 SIZE=224
 if [ $# -gt 0 ] && [[ $1 != -* ]]; then SIZE=$1; shift; fi
@@ -30,12 +33,18 @@ case ${MODEL:-production} in
     *) echo "MODEL must be production or slim"; exit 1 ;;
 esac
 if [ "$(uname)" = Darwin ]; then JIT=(); else JIT=(--jit); fi
+SPLITS=${SPLITS:-v2_1}
+case $SPLITS in
+    original) DATA_ARGS=(--train_split train --val_split validation) ;;
+    *) [ -f "$HERE/splits/$SPLITS/train.txt" ] || { echo "no lists in $HERE/splits/$SPLITS"; exit 1; }
+       DATA_ARGS=(--train_list "$HERE/splits/$SPLITS/train.txt" --val_list "$HERE/splits/$SPLITS/val.txt") ;;
+esac
 
 mkdir -p "$OUT"
 python -u "$HERE/train_fast.py" \
     --hf_dataset "$DS" --output_dir "$OUT" --experiment_name "$NAME" --seed "${SEED:-0}" \
     --cache_dir "${CACHE_DIR:-$OUT/cache}" ${JIT[@]+"${JIT[@]}"} --batches_per_call 1 \
-    --train_split train --val_split validation --val_resize nearest \
+    "${DATA_ARGS[@]}" --val_resize nearest \
     --backbone mobilenetv2 --alpha 0.35 --backbone_weights imagenet \
     --img_size "$SIZE" --num_bins "$SIZE" --tau 1.0 --fpn_ch 32 --simcc_ch 96 \
     "${MODEL_ARGS[@]}" \

@@ -529,18 +529,20 @@ def nearest_resize(rgb, size):
     return rgb[sy][:, sx]
 
 
-def load_dataset_from_parquet(parquet_dir: str, split: str, img_size: int, num_workers: int = 8, resize: str = "linear",
-                              exclude: frozenset = frozenset()):
+def load_dataset_from_parquet(parquet_dir: str, split, img_size: int, num_workers: int = 8, resize: str = "linear",
+                              only: frozenset = None):
     """
     Load dataset directly from local Parquet files (no HF caching).
 
     Args:
         parquet_dir: Path to local Parquet directory (e.g., './hf_dataset')
-        split: Split name ('train', 'validation', 'test')
+        split: Split name ('train', 'validation', 'test'), or a tuple of split names: their folders are read
+               one after the other
         img_size: Target image size
         num_workers: Number of workers for parallel processing
         resize: "linear" (bilinear) or "nearest" (as the application: see nearest_resize)
-        exclude: file names left out, before any image is decoded
+        only: if given, the file names to load. Each shard keeps only those rows as soon as it is read: the
+              other images are neither kept nor decoded. Every name must be found.
 
     Returns:
         images: np.ndarray [N, H, W, 3] uint8
@@ -560,26 +562,20 @@ def load_dataset_from_parquet(parquet_dir: str, split: str, img_size: int, num_w
         "train": "train",
         "test": "test",
     }
-    split_dir = split_dir_map.get(split, split)
 
-    # Try multiple possible locations for split data
-    possible_paths = [
-        parquet_path / split_dir,           # e.g., ./hf_dataset/train/
-        parquet_path / split,               # e.g., ./hf_dataset/validation/
-        parquet_path / "data" / split_dir,  # e.g., ./hf_dataset/data/train/
-        parquet_path / "data" / split,      # e.g., ./hf_dataset/data/validation/
-        parquet_path,                       # e.g., ./hf_dataset/ (parquet files in root)
-    ]
-
-    split_path = None
-    for p in possible_paths:
-        if p.exists():
-            # Check if it has parquet files (either directly or we'll check later)
+    def split_path_of(one):
+        split_dir = split_dir_map.get(one, one)
+        # Try multiple possible locations for split data
+        possible_paths = [
+            parquet_path / split_dir,           # e.g., ./hf_dataset/train/
+            parquet_path / one,                 # e.g., ./hf_dataset/validation/
+            parquet_path / "data" / split_dir,  # e.g., ./hf_dataset/data/train/
+            parquet_path / "data" / one,        # e.g., ./hf_dataset/data/validation/
+            parquet_path,                       # e.g., ./hf_dataset/ (parquet files in root)
+        ]
+        for p in possible_paths:
             if p.is_dir():
-                split_path = p
-                break
-
-    if split_path is None:
+                return p
         raise FileNotFoundError(
             f"Split directory not found. Tried:\n" +
             "\n".join(f"  - {p}" for p in possible_paths) +
@@ -587,13 +583,15 @@ def load_dataset_from_parquet(parquet_dir: str, split: str, img_size: int, num_w
             "\n".join(f"  - {x.name}" for x in parquet_path.iterdir()) if parquet_path.exists() else "  (directory doesn't exist)"
         )
 
-    print(f"Loading {split} from local Parquet: {split_path}", flush=True)
+    splits = (split,) if isinstance(split, str) else tuple(split)
+    split_paths = [split_path_of(one) for one in splits]
+    print(f"Loading {'+'.join(splits)} from local Parquet: {', '.join(map(str, split_paths))}", flush=True)
     start_time = time.time()
 
-    # Find all parquet files
-    parquet_files = sorted(split_path.glob("*.parquet"))
+    # Find all parquet files, folder after folder
+    parquet_files = [pf for p in split_paths for pf in sorted(p.glob("*.parquet"))]
     if not parquet_files:
-        raise FileNotFoundError(f"No .parquet files found in {split_path}")
+        raise FileNotFoundError(f"No .parquet files found in {', '.join(map(str, split_paths))}")
 
     print(f"  Found {len(parquet_files)} parquet files", flush=True)
 
@@ -607,24 +605,33 @@ def load_dataset_from_parquet(parquet_dir: str, split: str, img_size: int, num_w
     read_start = time.time()
 
     def read_parquet_file(pf):
-        return pq.read_table(pf)
+        if only is None:
+            return pq.read_table(pf)
+        # The names first: a shard without listed rows is not read, the others are cut at once.
+        keep = pa.array([n in only for n in pq.read_table(pf, columns=["filename"])["filename"].to_pylist()])
+        return pq.read_table(pf).filter(keep) if keep.true_count else None
 
     with ThreadPoolExecutor(max_workers=min(num_workers, len(parquet_files))) as executor:
-        tables = list(tqdm(
+        tables = [t for t in tqdm(
             executor.map(read_parquet_file, parquet_files),
             total=len(parquet_files),
             desc="Reading parquet",
             unit="file"
-        ))
+        ) if t is not None]
 
+    if not tables:
+        raise ValueError(f"none of the {len(only)} listed names is in {', '.join(map(str, split_paths))}")
     combined = pa.concat_tables(tables)
     del tables
     read_time = time.time() - read_start
     print(f"  Parquet read: {read_time:.1f}s", flush=True)
-    if exclude:
-        keep = np.array([name not in exclude for name in combined["filename"].to_pylist()], dtype=bool)
-        print(f"  Left out {int((~keep).sum())} of {len(keep)} rows (exclude list)", flush=True)
-        combined = combined.filter(pa.array(keep))
+    if only is not None:
+        found = combined["filename"].to_pylist()
+        missing = sorted(only - set(found))
+        if missing or len(found) != len(set(found)):
+            raise ValueError(f"of the {len(only)} listed names {len(missing)} are not in {', '.join(map(str, split_paths))} "
+                             f"({', '.join(missing[:5])}) and {len(found) - len(set(found))} are there more than once")
+        print(f"  Kept the {len(found)} listed rows", flush=True)
 
     n_samples = len(combined)
     print(f"  Found {n_samples} samples in {split} split", flush=True)
@@ -724,18 +731,18 @@ def load_dataset_from_parquet(parquet_dir: str, split: str, img_size: int, num_w
     return images, coords, has_doc, names
 
 
-def load_hf_dataset_to_numpy(hf_dataset: str, split: str, img_size: int, num_workers: int = 64, resize: str = "linear",
-                             exclude: frozenset = frozenset()):
+def load_hf_dataset_to_numpy(hf_dataset: str, split, img_size: int, num_workers: int = 64, resize: str = "linear",
+                             only: frozenset = None):
     """
     Load dataset from HuggingFace (Hub or local Parquet files).
 
     Args:
         hf_dataset: HuggingFace dataset name (e.g., 'mapo80/DocCornerDataset')
                     or path to local Parquet directory (e.g., './hf_dataset')
-        split: Split name ('train', 'validation', 'test')
+        split: Split name ('train', 'validation', 'test'); a tuple of names for a local Parquet directory
         img_size: Target image size
         num_workers: Number of workers for parallel processing
-        exclude: file names left out (local Parquet directory only)
+        only: the file names to load (local Parquet directory only), see load_dataset_from_parquet
 
     Returns:
         images: np.ndarray [N, H, W, 3] uint8
@@ -747,13 +754,13 @@ def load_hf_dataset_to_numpy(hf_dataset: str, split: str, img_size: int, num_wor
     is_local_path = "/" in hf_dataset or "\\" in hf_dataset or hf_dataset.startswith(".")
     if resize != "linear" and not (is_local_path and Path(hf_dataset).is_dir()):
         raise ValueError("resize='nearest' needs a local dataset folder")
-    if exclude and not (is_local_path and Path(hf_dataset).is_dir()):
-        raise ValueError("an exclude list needs a local dataset folder")
+    if (only is not None or not isinstance(split, str)) and not (is_local_path and Path(hf_dataset).is_dir()):
+        raise ValueError("a list of file names or of splits needs a local dataset folder")
 
     if is_local_path:
         hf_path = Path(hf_dataset)
         if hf_path.exists() and hf_path.is_dir():
-            return load_dataset_from_parquet(str(hf_path), split, img_size, num_workers, resize, exclude)
+            return load_dataset_from_parquet(str(hf_path), split, img_size, num_workers, resize, only)
         else:
             raise FileNotFoundError(
                 f"Local dataset directory not found: {hf_path.absolute()}\n"

@@ -1056,7 +1056,8 @@ source /workspace/env.sh
 bash /workspace/DocCornerNet/bench_speed.sh /workspace/DocCornerDataset /workspace/bench
 
 # 3. The training (the whole recipe, --jit and the cache included, is in train_recipe.sh; MODEL=slim for the
-#    slim model, SEED=<n> for another seed, extra train_fast.py options at the end)
+#    slim model, SEED=<n> for another seed, SPLITS=original for the dataset folders instead of the lists of
+#    splits/v2_1, extra train_fast.py options at the end)
 CACHE_DIR=/workspace/cache bash /workspace/DocCornerNet/train_recipe.sh /workspace/DocCornerDataset /workspace/runs my_run 224
 
 # 4. Results, from the local machine
@@ -1076,7 +1077,7 @@ pyarrow 23.0.1, OpenCV 4.11.0.86). TensorFlow brings its own CUDA: the image onl
 | `run.command`, `run.cwd`, `run.started` | the command line as launched (interpreter included), folder, start time |
 | `run.code` | git commit, `git_dirty`, `git_status`; with uncommitted changes their diff is saved as `code.diff` next to config.json and its SHA-256 is `diff_sha256`. `sources_sha256` hashes the `*.py`/`*.sh` files, for copies without git |
 | `run.environment` | host, OS, Python, TensorFlow, Keras, NumPy, the CUDA and cuDNN TensorFlow was built with, GPU names |
-| `run.data` | dataset folder, a hash of its files (names, sizes, dates), the exclude list (path, number of names, SHA-256) and, per split actually loaded, the rows, the documents and the SHA-256 of the list of file names after the exclusion, in load order |
+| `run.data` | dataset folder, a hash of its files (names, sizes, dates), the lists of file names if given (`lists.train`, `lists.val`: path, number of names, SHA-256 of the file) and, for `splits.train` and `splits.val`, where the rows come from (`split <name>` or `list <path>`), the rows, the documents and the SHA-256 of the file names in load order |
 
 `--seed` (default 0) seeds Python, NumPy, TensorFlow and Keras before anything random is created: the
 initial weights, the shuffle of every epoch, the augmentation and mixup draws. Hard-sample mining has no
@@ -1087,11 +1088,25 @@ scatter updates of the hard-sample state use atomic additions, and with mixed pr
 follows those differences. `tf.config.experimental.enable_op_determinism()` would remove most of this at a
 cost in speed, and is not turned on.
 
-`--exclude_list <file>` (one file name per line) keeps the listed files out of training and validation: they
-are dropped before decoding and before the cache, whose key includes the list, so a cache built with another
-list is not reused. Every name must exist in some split of the dataset (the test and synthetic splits
-included), otherwise the run stops at once and names the missing files. It needs `--hf_dataset` with a local
-dataset folder.
+### Training and validation from lists of file names
+
+`--train_list <file> --val_list <file>` (one file name per line, order irrelevant) train and validate on
+exactly the listed rows, taken from the union of the folders `train`, `val` (`validation` in the Hugging Face
+layout) and `val_synth` of the dataset, in place of `--train_split`/`--val_split`. This is how a split is changed without rewriting the dataset:
+`splits/` holds the lists, `splits/v2_1/` the current ones (whole groups of related images, a control set
+kept out of every choice, the test untouched: see `splits/v2_1/README.md`), and `train_recipe.sh` uses them
+unless `SPLITS=original`.
+
+- The two lists go together; a name in both, a name twice in a list, or a name that is not a row of
+  `train`/`val`/`val_synth` (a test image, a list made for another dataset version, a typo) stops the run
+  before anything is loaded, and is named. Labels and image bytes are not compared: on a new copy of the
+  dataset run `python splits/check_v2_1.py <dataset>` first (it checks the fingerprint of every row).
+- Without the two options nothing changes: the folders of `--train_split`/`--val_split`, as before.
+- Each shard keeps only the listed rows as soon as it is read: no other image is held in memory or decoded.
+  The rows are in the order of the dataset (folder, shard, row), whatever the order of the file.
+- The cache key includes the list (`train_list_<size>_<key>`, `val_list_<size>_<key>`): a cache built from
+  other lists, or from the folders, is not reused.
+- They need `--hf_dataset` with a local dataset folder.
 
 ---
 
@@ -1146,8 +1161,12 @@ Single tensor `[1, 9]`:
 │   ├── ValidationMetrics.update_with_indices()   # Track sample indices
 │   └── ValidationMetrics.compute_with_indices()  # Return per-sample errors
 ├── train_fast.py      # Same training as train_ultra.py with the per-step work on the GPU (use this one)
-├── train_recipe.sh    # One training of the current recipe, every option written out (MODEL=production or slim)
-├── test_train_record.py  # Seed, record of the run in config.json, exclude list (red, then green)
+├── train_recipe.sh    # One training of the current recipe, every option written out (MODEL=production or slim, SPLITS)
+├── test_train_record.py  # Seed, record of the run in config.json, training from lists of names (red, then green)
+├── splits/            # Splits as lists of file names over the dataset folders
+│   ├── hash_images.py, relations.py   # perceptual hashes -> relations/groups.tsv, relations/halo.tsv.gz
+│   ├── make_v2_1.py, check_v2_1.py    # split v2.1 (v2_1/*.txt) and its checks
+│   └── v2_1/README.md                 # method, composition, limits
 ├── bench_speed.sh     # Speed of the training scripts on the machine at hand
 ├── train_ultra.py     # Training script with OHEM support
 │   ├── HardSampleTracker        # Hard sample tracking class
