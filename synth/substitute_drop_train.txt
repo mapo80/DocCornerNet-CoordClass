@@ -1,0 +1,47 @@
+# Pool photos of train.txt left out of substitute_documents.py (--drop), chosen on 2026-12-12: the source dataset
+# mirrored these photos (augmentation by flip), so their text reads backwards. Found by OCR (tesseract on the document
+# rectified in 8 orientations, mirrored or not) and checked by eye on every document the OCR could not settle.
+business_cards_n3hbf_000020.jpg
+business_cards_n3hbf_000390.jpg
+business_cards_n3hbf_000413.jpg
+business_cards_n3hbf_000498.jpg
+business_cards_n3hbf_001107.jpg
+business_cards_n3hbf_001126.jpg
+business_cards_n3hbf_001245.jpg
+business_cards_n3hbf_001309.jpg
+business_cards_n3hbf_001367.jpg
+business_cards_n3hbf_001371.jpg
+business_cards_n3hbf_001418.jpg
+business_cards_n3hbf_001527.jpg
+business_cards_n3hbf_001771.jpg
+id_detections_000550.jpg
+id_detections_000747.jpg
+id_detections_003536.jpg
+id_detections_004029.jpg
+id_detections_004277.jpg
+id_detections_004678.jpg
+id_detections_004801.jpg
+id_detections_005187.jpg
+id_detections_005818.jpg
+id_detections_005912.jpg
+id_detections_006279.jpg
+id_detections_007189.jpg
+id_detections_008515.jpg
+idcard_g2wbl_002874.jpg
+idcard_g2wbl_004115.jpg
+idcard_g2wbl_004858.jpg
+idcard_g2wbl_005191.jpg
+idcard_g2wbl_005510.jpg
+idcard_g2wbl_005620.jpg
+idcard_g2wbl_005665.jpg
+idcard_g2wbl_005745.jpg
+idcard_g2wbl_005975.jpg
+idcard_g2wbl_006025.jpg
+idcard_jj_004115.jpg
+idcard_jj_004845.jpg
+idcard_jj_004858.jpg
+idcard_jj_004982.jpg
+idcard_jj_005510.jpg
+idcard_jj_006025.jpg
+sdf_n0tlb_001101.jpg
+sdf_n0tlb_001194.jpg

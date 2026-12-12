@@ -1,9 +1,12 @@
 """
 What check_v2_1.py must catch about the synthetic images and the excluded images, written before the checks (red,
 then green). It runs check_v2_1.py on the dataset and the folder of the synthetic images made for the split: once
-on the lists as they are (they pass), once on a copy of the lists and of the extra folder (shards linked,
-provenance rewritten, the first train_synth shard rewritten) with one defect of each kind (each must be named).
-Two runs of check_v2_1.py, one at a time: about 30 s, 1.4 GB.
+on the lists as they are, with every training list of <lists_dir>/variants as --variant (they pass), once on a
+copy of the lists and of the extra folder (shards linked, provenance rewritten, the first train_synth shard
+rewritten) with one defect of each kind (each must be named), once on the lists as they are with a copy of the
+variant list train_subst_oldsynth.txt and of its folder train_oldsynth (provenance rewritten, the first shard
+rewritten) with one defect of each kind of the variants (each must be named).
+Three runs of check_v2_1.py, one at a time: about 1 min, 1.5 GB.
 
     python splits/test_check_v2_1.py <dataset_dir> <extra_dir> --scratch <dir> [--splits <lists_dir>]
 """
@@ -24,10 +27,13 @@ EXTRA = ("train_synth", "val_synth", "control_synth")
 CORNERS = [f"corner_{c}_{a}" for c in ("tl", "tr", "br", "bl") for a in ("x", "y")]
 
 
-def check(dataset, extra, splits):
+VARIANT, VARIANT_FOLDER = "train_subst_oldsynth.txt", "train_oldsynth"
+
+
+def check(dataset, extra, splits, variants=()):
     """Exit code and output of check_v2_1.py."""
-    run = subprocess.run([sys.executable, str(HERE / "check_v2_1.py"), str(dataset), str(extra), "--splits", str(splits)],
-                         capture_output=True, text=True)
+    run = subprocess.run([sys.executable, str(HERE / "check_v2_1.py"), str(dataset), str(extra), "--splits", str(splits)]
+                         + [a for v in variants for a in ("--variant", str(v))], capture_output=True, text=True)
     return run.returncode, run.stdout + run.stderr
 
 
@@ -43,8 +49,9 @@ def photo_fields(record):
     return [k for k, v in sorted(record.items()) if k.endswith("_photo") and v]
 
 
-def shift_corners(src, dst, name):
-    """Copy of a shard, batch by batch, where the corners of `name` start one corner later (tr, br, bl, tl)."""
+def shift_corners(src, dst, name, rename=None):
+    """Copy of a shard, batch by batch, where the corners of `name` start one corner later (tr, br, bl, tl) and
+    the rows named in `rename` ({old: new}) have another file name."""
     pf = pq.ParquetFile(src)
     writer = pq.ParquetWriter(dst, pf.schema_arrow)
     for batch in pf.iter_batches(batch_size=250):
@@ -53,6 +60,7 @@ def shift_corners(src, dst, name):
             if r["filename"] == name:
                 xy = [r[c] for c in CORNERS]
                 r.update(zip(CORNERS, xy[2:] + xy[:2]))
+            r["filename"] = (rename or {}).get(r["filename"], r["filename"])
         writer.write_table(pa.Table.from_pylist(rows, schema=pf.schema_arrow))
     writer.close()
 
@@ -69,10 +77,14 @@ def main():
     tmp = Path(tempfile.mkdtemp(prefix="test_check_v2_1_", dir=args.scratch))
     failed = 0
     try:
-        code, out = check(dataset, extra, args.splits)
-        ok = code == 0 and "all checks passed" in out
+        variants = sorted((args.splits / "variants").glob("*.txt"))
+        code, out = check(dataset, extra, args.splits, variants)
+        ok = code == 0 and "all checks passed" in out and all(f"{v.name} " in out.strip().splitlines()[-1] for v in variants)
         failed += not ok
-        print(f"{'GREEN' if ok else 'RED  '}  the lists as they are pass: {out.strip().splitlines()[-1] if out.strip() else code}")
+        print(f"{'GREEN' if ok else 'RED  '}  the lists as they are pass, with the variants {[v.name for v in variants]}: "
+              f"{out.strip().splitlines()[-1] if out.strip() else code}")
+        if not ok:
+            print(out)
 
         # a copy of the lists and of the extra folder, one defect of each kind
         splits, bad_extra = tmp / "v2_1", tmp / "extra"
@@ -147,6 +159,62 @@ def main():
             print(f"{'GREEN' if ok else 'RED  '}  named: {what}")
         if failed:
             print("\n--- output of check_v2_1.py on the defective copy\n" + out)
+
+        # a variant list and its folder of extra data, one defect of each kind; the lists of v2.1 as they are
+        failed_before = failed
+        names = read(args.splits / "variants" / VARIANT)
+        vprov = [json.loads(line) for line in open(extra / VARIANT_FOLDER / "provenance.jsonl")]
+        kept = [r for r in vprov if r["verdetto"] == "tieni" and r["filename"] in names]
+        vshards = sorted((extra / VARIANT_FOLDER).glob("*.parquet"))
+        in_first = set(pq.ParquetFile(vshards[0]).read(columns=["filename"]).column("filename").to_pylist())
+        turned_v, renamed = [r for r in kept if r["filename"] in in_first][:2]
+        wrong_src, no_src = kept[-1], kept[-2]
+        wrong_src["document_photo"] = real["val"][0]
+        no_src["scene_photo"] = None
+        dropped = lists["train"][0]
+        added = [real["val"][1], lists["control"][0], lists["test_clean"][0], old_train, excluded[0], names[-1]]
+        variant = tmp / "variant" / VARIANT
+        variant.parent.mkdir()
+        variant.write_text("\n".join([n for n in names if n != dropped] + added) + "\n")
+        v_extra = tmp / "extra_variant"
+        v_extra.mkdir()
+        for folder in (p for p in extra.iterdir() if p.is_dir() and p.name != VARIANT_FOLDER):
+            (v_extra / folder.name).symlink_to(folder.resolve())
+        (v_extra / VARIANT_FOLDER).mkdir()
+        for f in (extra / VARIANT_FOLDER).iterdir():
+            if f.name != "provenance.jsonl" and f != vshards[0]:
+                (v_extra / VARIANT_FOLDER / f.name).symlink_to(f.resolve())
+        with open(v_extra / VARIANT_FOLDER / "provenance.jsonl", "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in vprov)
+        # a row of the folder named as its row of the dataset: one name, two folders
+        shift_corners(vshards[0], v_extra / VARIANT_FOLDER / vshards[0].name, turned_v["filename"],
+                      {renamed["filename"]: renamed["dataset_filename"]})
+        v = VARIANT
+        expected = {
+            "variant: name twice": (f"{v}: names twice in the list", names[-1]),
+            "variant: name of val.txt": (f"{v}: names of val.txt", real["val"][1]),
+            "variant: name of control.txt": (f"{v}: names of control.txt", lists["control"][0]),
+            "variant: name of test_clean.txt": (f"{v}: names of test_clean.txt", lists["test_clean"][0]),
+            "variant: old generator": ("old generator", v, old_train),
+            "variant: excluded image": (f"{v}: images of excluded.tsv", excluded[0]),
+            "variant: a name of train.txt missing": (f"{v}: names of train.txt missing", dropped),
+            "variant: a name in no folder": (f"{v}: names in no folder", renamed["filename"]),
+            "variant: a name in two folders": (f"{renamed['dataset_filename']} is a row of train and of extra/{VARIANT_FOLDER}",),
+            "variant: rows, provenance and names.txt of its folder": (f"{VARIANT_FOLDER}: the rows, provenance.jsonl and names.txt",),
+            "variant: corner order": (f"{v}: documents whose corners are not clockwise", turned_v["filename"]),
+            "variant: a source outside train.txt": (f"{v}: added images with a source outside the real images of train.txt",
+                                                    f"{wrong_src['filename']} <- {real['val'][0]}"),
+            "variant: an added image without both sources": (f"{v}: added images without scene_photo and document_photo",
+                                                             no_src["filename"]),
+        }
+        code, out = check(dataset, v_extra, args.splits, [variant])
+        lines = out.splitlines()
+        for what, parts in expected.items():
+            ok = code == 1 and any(all(p in line for p in parts) for line in lines)
+            failed += not ok
+            print(f"{'GREEN' if ok else 'RED  '}  named: {what}")
+        if failed > failed_before:
+            print("\n--- output of check_v2_1.py on the defective variant\n" + out)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"\n{failed} red" if failed else "\nall green")

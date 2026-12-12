@@ -10,11 +10,13 @@
           the photos are reviewed by eye afterwards (curate_scenes.py).
   docs  : photos whose document will be cut out and pasted: label inside the frame, at least 10% of it, and a
           known physical format (physical.document_format), at most --per_source_docs per source (2.5 x for
-          physically small documents), at most n_docs in all.
+          physically small documents), at most n_docs in all; --formats: only documents of these formats.
 
 usage: python extract_sources.py <DocCornerDataset_root> <split[,split...]> <work_dir> --only names.txt
                                  [--n_docs N] [--per_source_docs N] [--per_source_scenes N] [--empty_per_source N]
+                                 [--formats name[,name...]]
   <split>: folders of the dataset to read (e.g. train,val); --only: the photos that may be used (one name per line).
+  Documents only (a pool of documents to paste, e.g. for substitute_documents.py): --per_source_scenes 0 --empty_per_source 0.
 writes <work_dir>/sources.json, scenes/, docs/. Reads one parquet shard at a time.
 """
 import collections, glob, io, json, os, re, sys
@@ -28,7 +30,7 @@ import make_synthetic as ms
 import physical
 
 args = sys.argv[1:]
-opts = {"--only": None, "--n_docs": "100000", "--per_source_docs": "100000", "--per_source_scenes": "100000", "--empty_per_source": "20"}
+opts = {"--only": None, "--n_docs": "100000", "--per_source_docs": "100000", "--per_source_scenes": "100000", "--empty_per_source": "20", "--formats": None}
 for k in list(opts):
     if k in args:
         i = args.index(k); opts[k] = args[i + 1]; del args[i:i + 2]
@@ -43,6 +45,7 @@ CARD_AREA = float(np.mean(physical.FORMATS["card"][:2]))
 source = lambda n: re.sub(r"_\d+$", "", n.rsplit(".", 1)[0])
 rng = np.random.default_rng(7)
 only = {l.strip() for l in open(opts["--only"]) if l.strip()}
+FORMATS = None if opts["--formats"] is None else set(opts["--formats"].split(","))
 
 
 def scene_size(w, h):
@@ -83,7 +86,7 @@ for f in rng.permutation(sorted(f for sp in split.split(",") for f in glob.glob(
         seen[s] += 1
         fmt = physical.document_format(s, q, w, h)
         area = ms.polygon_area(lab.reshape(4, 2))
-        if (fmt is not None and lab.min() > 0.02 and lab.max() < 0.98 and area >= 0.10 and len(out["docs"]) < N_DOCS
+        if (fmt is not None and (FORMATS is None or fmt["name"] in FORMATS) and lab.min() > 0.02 and lab.max() < 0.98 and area >= 0.10 and len(out["docs"]) < N_DOCS
                 and count["docs"][s] < (int(2.5 * CAP_DOCS) if fmt["name"] in SMALL else CAP_DOCS)):
             with open(os.path.join(work, "docs", name), "wb") as fh:
                 fh.write(data)

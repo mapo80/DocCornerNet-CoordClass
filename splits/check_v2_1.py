@@ -23,9 +23,17 @@ with 1 and names the offending files if any check fails.
   - corner order (clockwise on screen, first corner = argmin(x + y) in normalised coordinates) of every
     document of train.txt and of every synthetic document of <extra_dir> in a list;
   - the dataset and <extra_dir> are those the lists were made from (summary.json: fingerprints of every row);
-  - with --twice DIR: make_v2_1.py run twice (different PYTHONHASHSEED) writes the same lists, byte for byte.
+  - with --twice DIR: make_v2_1.py run twice (different PYTHONHASHSEED) writes the same lists, byte for byte;
+  - with --variant LIST (repeatable; a training list of v2_1/variants: train.txt plus images of the other folders
+    of <extra_dir>, e.g. train_subst, train_oldsynth): those folders are read too, and every name of every folder
+    read is a row of one folder only; their rows, provenance.jsonl and names.txt name the same images; the list
+    has every name of train.txt, no name twice, no name of the other lists, of the old generator or of
+    excluded.tsv, no image with the bytes of one of the other lists or twice; every name is a row of the
+    folders of train.txt or of those folders, every added name of those folders; every document of the list is
+    in the corner order; every added image has a scene_photo and a document_photo in provenance.jsonl, both
+    among the real images of train.txt.
 
-    python splits/check_v2_1.py <dataset_dir> <extra_dir> [--twice <scratch_dir>]
+    python splits/check_v2_1.py <dataset_dir> <extra_dir> [--twice <scratch_dir>] [--variant <list> ...]
 """
 import argparse
 import collections
@@ -57,6 +65,8 @@ def main():
     ap.add_argument("extra", type=Path, help="the folder of the synthetic images made for the split (train_synth, val_synth, control_synth)")
     ap.add_argument("--splits", type=Path, default=HERE / "v2_1")
     ap.add_argument("--twice", type=Path, default=None, help="scratch folder: regenerate twice and compare")
+    ap.add_argument("--variant", type=Path, action="append", default=[],
+                    help="a training list of v2_1/variants to check as well (repeatable)")
     args = ap.parse_args()
     problems = []
 
@@ -110,6 +120,10 @@ def main():
     for what, got, key in (("dataset", fingerprint, "dataset_fingerprint_sha256"), (str(args.extra), extra_fingerprint, "extra_fingerprint_sha256")):
         if got != summary[key]:
             problem(f"{what}: fingerprint {got[:12]} is not that of the lists ({summary[key][:12]})")
+    # the folders of the variants: every other subfolder of <extra_dir> with parquet shards (not in the fingerprint)
+    variant_folders = sorted(p.name for p in args.extra.iterdir() if p.is_dir() and p.name not in EXTRA and any(p.glob("*.parquet"))) \
+        if args.variant else []
+    read(args.extra, variant_folders, "extra/")
 
     unknown = [n for n in where if n not in folder_of]
     if unknown:
@@ -237,6 +251,63 @@ def main():
         if bad:
             problem(f"{k}.txt: documents whose corners are not clockwise from argmin(x + y)", bad)
 
+    # ---------------------------------------------------------------- variants of the training list
+    vprov = {}
+    for folder in variant_folders:
+        rows = {n for n, f in folder_of.items() if f == f"extra/{folder}"}
+        xprov = {r["filename"]: r for r in map(json.loads, open(args.extra / folder / "provenance.jsonl"))}
+        written = (args.extra / folder / "names.txt").read_text().split()
+        if set(xprov) != rows or sorted(written) != sorted(rows):
+            problem(f"{folder}: the rows, provenance.jsonl and names.txt of {args.extra} name different images",
+                    rows ^ set(xprov) | rows ^ set(written))
+        vprov.update(xprov)
+    variant_rows = {n for n, f in folder_of.items() if f[len("extra/"):] in variant_folders}
+    train_real = set(lists["train"]) - extra_rows - old_synthetic
+    other_sha = {sha[n]: k for k in LISTS if k != "train" for n in lists[k] if n in sha}
+    for path in args.variant:
+        v = path.name
+        names = path.read_text().split()
+        counts = collections.Counter(names)
+        if any(c > 1 for c in counts.values()):
+            problem(f"{v}: names twice in the list", [n for n, c in counts.items() if c > 1])
+        listed = set(names)
+        if set(lists["train"]) - listed:
+            problem(f"{v}: names of train.txt missing", set(lists["train"]) - listed)
+        for k in LISTS:
+            if k != "train" and listed & set(lists[k]):
+                problem(f"{v}: names of {k}.txt", listed & set(lists[k]))
+        if listed & old_synthetic:
+            problem(f"synthetic images of the old generator (train and val_synth of the dataset) in {v}", listed & old_synthetic)
+        if listed & set(excluded):
+            problem(f"{v}: images of excluded.tsv", listed & set(excluded))
+        if listed - set(folder_of):
+            problem(f"{v}: names in no folder of the dataset or of {args.extra}", listed - set(folder_of))
+        allowed = set(FOLDERS["train"]) | {f"extra/{f}" for f in variant_folders}
+        outside = [f"{n} ({folder_of[n]})" for n in listed if n in folder_of and folder_of[n] not in allowed]
+        if outside:
+            problem(f"{v}: names outside {'/'.join(sorted(allowed))}", outside)
+        added = listed - set(lists["train"])
+        if added - variant_rows:
+            problem(f"{v}: added names that are not rows of {'/'.join(variant_folders) or 'a variant folder'} of {args.extra}",
+                    added - variant_rows)
+        same = [f"{n} = {k}.txt" for n in listed if n in sha and sha[n] in other_sha for k in [other_sha[sha[n]]]]
+        if same:
+            problem(f"{v}: images with the bytes of an image of another list", same)
+        by_sha = collections.Counter(sha[n] for n in listed if n in sha)
+        if any(c > 1 for c in by_sha.values()):
+            problem(f"{v}: same bytes twice in the list", [n for n in listed if n in sha and by_sha[sha[n]] > 1])
+        bad = [n for n in listed if n in folder_of and not neg[n] and not order_ok(n)]
+        if bad:
+            problem(f"{v}: documents whose corners are not clockwise from argmin(x + y)", bad)
+        new = sorted(added & variant_rows & set(vprov))
+        no_source = [n for n in new if not (vprov[n].get("scene_photo") and vprov[n].get("document_photo"))]
+        if no_source:
+            problem(f"{v}: added images without scene_photo and document_photo in provenance.jsonl", no_source)
+        outside = [f"{n} <- {vprov[n][k]}" for n in new for k in ("scene_photo", "document_photo")
+                   if vprov[n].get(k) and vprov[n][k] not in train_real]
+        if outside:
+            problem(f"{v}: added images with a source outside the real images of train.txt", outside)
+
     # ---------------------------------------------------------------- the same lists from a second and third run
     if args.twice:
         for run, seed in (("a", "1"), ("b", "2")):
@@ -247,7 +318,7 @@ def main():
                 if k != "control" and (out / f"{k}.txt").read_bytes() != raw[k].encode():
                     problem(f"run {run} of make_v2_1.py wrote another {k}.txt")
 
-    sizes = ", ".join(f"{k} {len(v)}" for k, v in lists.items())
+    sizes = ", ".join([f"{k} {len(v)}" for k, v in lists.items()] + [f"{p.name} {len(p.read_text().split())}" for p in args.variant])
     if problems:
         print("\n".join(problems))
         print(f"\nFAILED ({len(problems)} problems) - {sizes}")
