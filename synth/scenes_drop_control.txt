@@ -1,0 +1,67 @@
+# Scene photos of control.txt removed by eye (sheets of curate_scenes.py, 2026-12-12). One photo name per line.
+# the reference document does not lie on the surface (held in the hand, on a lap): its plane is not the table's
+card_4_class_003874.jpg
+card_4_class_004102.jpg
+card_4_class_004347.jpg
+card_corner_007112.jpg
+card_corner_008511.jpg
+card_corner_008522.jpg
+card_corner_009275.jpg
+id_detections_001083.jpg
+id_detections_002402.jpg
+id_detections_006844.jpg
+id_detections_010128.jpg
+id_detections_010144.jpg
+idcard_final_polygon_000707.jpg
+idcard_final_polygon_001416.jpg
+idcard_final_polygon_003520.jpg
+midv2019_000127.jpg
+midv2019_000333.jpg
+midv2019_000837.jpg
+midv2019_000857.jpg
+midv2019_001208.jpg
+midv500_001055.jpg
+midv500_001078.jpg
+midv500_001997.jpg
+midv500_002002.jpg
+midv500_004818.jpg
+# another document, sheet, card, book or printed box visible (it would be left without a label)
+bienban_000102.jpg
+bienban_000306.jpg
+bienban_000417.jpg
+bienban_000570.jpg
+id_detections_003250.jpg
+id_detections_005029.jpg
+id_detections_006778.jpg
+id_detections_007329.jpg
+idcard_final_polygon_001752.jpg
+idcard_final_polygon_003713.jpg
+idcard_final_polygon_005964.jpg
+bienban_000301.jpg
+bienban_000405.jpg
+id_card_skew_000474.jpg
+id_detections_005630.jpg
+id_detections_005910.jpg
+midv2019_000854.jpg
+midv2019_001266.jpg
+midv500_000492.jpg
+midv500_002601.jpg
+midv500_004020.jpg
+midv500_004023.jpg
+midv500_004629.jpg
+seg_paper_001362.jpg
+# outdoors, a tree, a ledge, a railing
+idcard_final_polygon_000796.jpg
+idcard_final_polygon_002991.jpg
+# text printed over the photo by the camera app or the source (watermark, address and time), padding bars
+documento_nlsft_000006.jpg
+receipt_detection_003807.jpg
+receipt_detection_003846.jpg
+receipt_detection_004337.jpg
+receipt_detection_9exb2_000756.jpg
+receipt_detection_9exb2_000795.jpg
+seg_paper_000167.jpg
+seg_paper_000556.jpg
+seg_paper_000741.jpg
+seg_paper_001181.jpg
+seg_paper_001756.jpg
