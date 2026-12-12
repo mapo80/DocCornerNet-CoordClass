@@ -1064,7 +1064,13 @@ CACHE_DIR=/workspace/cache bash /workspace/DocCornerNet/train_recipe.sh /workspa
 
 # 4. Results, from the local machine
 rsync -az -e "ssh -p <PORT>" root@<HOST>:/workspace/runs/my_run/ ./my_run/
+
+# 5. The int8 model the application runs (CPU only: on the local machine too), as the production model was exported
+bash export_recipe.sh ./my_run <DocCornerDataset>       # ./my_run/my_run_int8_simcc_app.tflite
 ```
+
+`export_recipe.sh` holds the export options of the production model: from the weights of `v2_recipe_224_r2` it
+rebuilds the file the application ships byte for byte (TensorFlow 2.17.1, Keras 3.13.2, NumPy 1.26.4).
 
 `setup_remote.sh` pins the versions the tests ran on (TensorFlow 2.17.1, Keras 3.13.2, NumPy 1.26.4,
 pyarrow 23.0.1, OpenCV 4.11.0.86). TensorFlow brings its own CUDA: the image only needs the driver.

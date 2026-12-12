@@ -13,8 +13,25 @@
 #   validation images are in the folder EXTRA_DATA (default: DocCornerDataset_<SPLITS>_extra next to
 #   <dataset_dir>), passed as --extra_data. SPLITS=original: the folders train and val of the dataset, as the
 #   production run v2_recipe_224_r2 was trained.
+#   TRAIN_LIST (temporary, for the experiments of splits/v2_1/variants/): another training list instead of
+#   splits/<SPLITS>/train.txt, a path absolute or relative to this folder; refused with SPLITS=original.
 #   SEED (default 0), CACHE_DIR (default <output_dir>/cache).
 #   The remaining arguments go to train_fast.py and win over the recipe.
+#
+# Corrections of "gradino 1", one variable each (=1 to turn it on; unset or 0: the recipe as it was). Each is
+# trained alone against the base, 2 seeds. Temporary: when its experiment decides, the winner becomes the recipe
+# and the variable goes away with its option.
+#   FIX_PHOTOMETRY=1   D13, --fix_photometry: brightness, contrast and saturation before the ImageNet normalization
+#   FIX_EDGE_TARGET=1  D2, --fix_edge_target: SimCC targets whose expected bin is the label up to the border
+#   FIX_NO_GAU=1       D5, no --use_gau: the coordinate loss, the hard-sample errors and the metrics read the soft-argmax
+#                      of the SimCC logits, the path exported to int8, instead of the GAU refinement after it, which
+#                      the int8 model does not contain (MODEL=slim has no GAU already)
+#   FIX_RESIZE=1       D3, --fix_resize instead of --val_resize nearest: training and validation images resized as the
+#                      app does (frame at 720 px, then antialiased bilinear); a cache folder of its own
+#   FIX_GEOMETRY=1     D1 and D18, --fix_geometry: rotation, perspective and flip as one transform of image and corners,
+#                      redrawn rather than clipping a corner to the frame; corners back in the order convention
+#   SMALL_DOC_REPEAT=K --small_doc_repeat K: in every training epoch the real documents under 10% of the frame appear
+#                      K times, those between 10% and 20% round(sqrt(K)) times (unset or 1: the recipe as it was)
 #
 # Every option that decides the result is written out, defaults included, as in the config.json of the
 # production run (v2_recipe_224_r2, A40). Not passed: --num_workers (loading speed only; it was 8 there) and
@@ -23,7 +40,7 @@
 # from was not recorded: here the backbone starts from the ImageNet weights. The log goes to
 # <output_dir>/<experiment_name>.log as well as to the terminal.
 set -euo pipefail
-[ $# -ge 3 ] || { sed -n '2,24p' "$0"; exit 1; }
+[ $# -ge 3 ] || { sed -n '2,41p' "$0"; exit 1; }
 DS=$1; OUT=$2; NAME=$3; shift 3
 SIZE=224
 if [ $# -gt 0 ] && [[ $1 != -* ]]; then SIZE=$1; shift; fi
@@ -35,13 +52,32 @@ case ${MODEL:-production} in
     *) echo "MODEL must be production or slim"; exit 1 ;;
 esac
 if [ "$(uname)" = Darwin ]; then JIT=(); else JIT=(--jit); fi
+FIX_ARGS=()
+on() { case ${!1:-0} in 1) return 0 ;; 0) return 1 ;; *) echo "$1 must be 1 or 0"; exit 1 ;; esac; }
+on FIX_PHOTOMETRY && FIX_ARGS+=(--fix_photometry)
+on FIX_EDGE_TARGET && FIX_ARGS+=(--fix_edge_target)
+on FIX_GEOMETRY && FIX_ARGS+=(--fix_geometry)
+case ${SMALL_DOC_REPEAT:-1} in
+    1) ;;
+    [2-9]|[1-9][0-9]) FIX_ARGS+=(--small_doc_repeat "$SMALL_DOC_REPEAT") ;;
+    *) echo "SMALL_DOC_REPEAT must be a whole number from 1 to 99"; exit 1 ;;
+esac
+RESIZE_ARGS=(--val_resize nearest)
+on FIX_RESIZE && RESIZE_ARGS=(--fix_resize)
+if on FIX_NO_GAU; then
+    KEPT=(); for a in "${MODEL_ARGS[@]}"; do [ "$a" = --use_gau ] || KEPT+=("$a"); done; MODEL_ARGS=("${KEPT[@]}")
+fi
 SPLITS=${SPLITS:-v2_1}
 case $SPLITS in
-    original) DATA_ARGS=(--train_split train --val_split validation) ;;
+    original) [ -z "${TRAIN_LIST:-}" ] || { echo "TRAIN_LIST needs a SPLITS with lists"; exit 1; }
+              DATA_ARGS=(--train_split train --val_split validation) ;;
     *) [ -f "$HERE/splits/$SPLITS/train.txt" ] || { echo "no lists in $HERE/splits/$SPLITS"; exit 1; }
+       TRAIN_LIST=${TRAIN_LIST:-splits/$SPLITS/train.txt}
+       [[ $TRAIN_LIST == /* ]] || TRAIN_LIST=$HERE/$TRAIN_LIST
+       [ -f "$TRAIN_LIST" ] || { echo "no file $TRAIN_LIST (TRAIN_LIST)"; exit 1; }
        EXTRA_DATA=${EXTRA_DATA:-$(dirname "$DS")/DocCornerDataset_${SPLITS}_extra}
        [ -d "$EXTRA_DATA" ] || { echo "no folder $EXTRA_DATA: the lists of splits/$SPLITS name its rows (set EXTRA_DATA)"; exit 1; }
-       DATA_ARGS=(--train_list "$HERE/splits/$SPLITS/train.txt" --val_list "$HERE/splits/$SPLITS/val.txt"
+       DATA_ARGS=(--train_list "$TRAIN_LIST" --val_list "$HERE/splits/$SPLITS/val.txt"
                   --extra_data "$EXTRA_DATA") ;;
 esac
 
@@ -49,7 +85,7 @@ mkdir -p "$OUT"
 python -u "$HERE/train_fast.py" \
     --hf_dataset "$DS" --output_dir "$OUT" --experiment_name "$NAME" --seed "${SEED:-0}" \
     --cache_dir "${CACHE_DIR:-$OUT/cache}" ${JIT[@]+"${JIT[@]}"} --batches_per_call 1 \
-    "${DATA_ARGS[@]}" --val_resize nearest \
+    "${DATA_ARGS[@]}" "${RESIZE_ARGS[@]}" \
     --backbone mobilenetv2 --alpha 0.35 --backbone_weights imagenet \
     --img_size "$SIZE" --num_bins "$SIZE" --tau 1.0 --fpn_ch 32 --simcc_ch 96 \
     "${MODEL_ARGS[@]}" \
@@ -59,4 +95,4 @@ python -u "$HERE/train_fast.py" \
     --augment --rotation_range 10.0 --perspective_intensity 0.03 --mixup_alpha 0.0 --ema_decay 0.999 \
     --hard_mining --hard_mining_score --hard_mining_weight 2.5 --hard_mining_threshold 12.0 \
     --hard_mining_top_k 0.0 --hard_mining_start 0.15 \
-    "$@" 2>&1 | tee "$OUT/$NAME.log"
+    ${FIX_ARGS[@]+"${FIX_ARGS[@]}"} "$@" 2>&1 | tee "$OUT/$NAME.log"

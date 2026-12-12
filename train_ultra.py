@@ -48,7 +48,9 @@ Usage:
 """
 
 import argparse
+import io
 import json
+import math
 import os
 import shutil
 import sys
@@ -529,6 +531,59 @@ def nearest_resize(rgb, size):
     return rgb[sy][:, sx]
 
 
+APP_FRAME_LONG_EDGE = 720
+
+
+def app_frame_size(width, height, max_resolution=APP_FRAME_LONG_EDGE):
+    """
+    The size of the frame the live detection of the app sees (calculateFrameSize in VideoFrameResizer.ts of the
+    app): the long edge limited to max_resolution, the other edge from the aspect ratio, both rounded as
+    Math.round; a square image is limited by its height.
+    """
+    aspect = width / height
+    if width > height:
+        tw = min(width, max_resolution)
+        th = tw / aspect
+    else:
+        th = min(height, max_resolution)
+        tw = th * aspect
+    return math.floor(tw + 0.5), math.floor(th + 0.5)
+
+
+def bilinear_no_antialias(rgb, width, height):
+    """
+    The image (H, W, 3 uint8) drawn into width x height as the app draws the camera image into its frame (WebGL
+    LINEAR filtering, no mipmaps): each pixel centre maps to the source, sampled between its 4 nearest texel
+    centres (clamped to the edge), rounded to the nearest level.
+    """
+    h, w = rgb.shape[:2]
+    if (w, h) == (width, height):
+        return rgb
+    fy = np.clip((np.arange(height) + 0.5) * (h / height) - 0.5, 0, h - 1)
+    fx = np.clip((np.arange(width) + 0.5) * (w / width) - 0.5, 0, w - 1)
+    y0 = np.floor(fy).astype(np.int64)
+    x0 = np.floor(fx).astype(np.int64)
+    y1 = np.minimum(y0 + 1, h - 1)
+    x1 = np.minimum(x0 + 1, w - 1)
+    wy = (fy - y0)[:, None, None]
+    wx = (fx - x0)[None, :, None]
+    row = rgb[y0].astype(np.float64) * (1 - wy) + rgb[y1].astype(np.float64) * wy
+    out = row[:, x0] * (1 - wx) + row[:, x1] * wx
+    return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def app_resize(image_bytes, size):
+    """
+    The model input the app makes of an image, as uint8 RGB size x size: decoded with Pillow, reduced to the
+    frame of the live detection (long edge 720, bilinear without antialias), then to the model size with the
+    antialiased bilinear resize of corner_input.cpp (Pillow's Image.resize BILINEAR, which cvlite reproduces).
+    The same chain as the evaluation bench of the app. train_fast.py --fix_resize (temporary option).
+    """
+    rgb = np.asarray(Image.open(io.BytesIO(image_bytes)).convert("RGB"))
+    frame = bilinear_no_antialias(rgb, *app_frame_size(rgb.shape[1], rgb.shape[0]))
+    return np.asarray(Image.fromarray(frame).resize((size, size), Image.BILINEAR), dtype=np.uint8)
+
+
 def load_dataset_from_parquet(parquet_dir: str, split, img_size: int, num_workers: int = 8, resize: str = "linear",
                               only: dict = None):
     """
@@ -540,7 +595,8 @@ def load_dataset_from_parquet(parquet_dir: str, split, img_size: int, num_worker
                folders are read one after the other
         img_size: Target image size
         num_workers: Number of workers for parallel processing
-        resize: "linear" (bilinear) or "nearest" (as the application: see nearest_resize)
+        resize: "linear" (bilinear), "nearest" (as the old application: see nearest_resize) or "app" (as the
+                application now: see app_resize)
         only: if given, the file names to load, each with the element of `split` it is read from
               ({name: split}). Each shard keeps only those rows as soon as it is read: the other images are
               neither kept nor decoded. Every name must be found, once.
@@ -681,6 +737,8 @@ def load_dataset_from_parquet(parquet_dir: str, split, img_size: int, num_worker
     def process_image_cv2(args):
         """Process a single image from bytes using OpenCV (faster than PIL)."""
         idx, img_bytes = args
+        if resize == "app":
+            return idx, app_resize(img_bytes, img_size)
         # Decode JPEG/PNG from bytes
         img_array = np.frombuffer(img_bytes, dtype=np.uint8)
         img = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
@@ -756,7 +814,7 @@ def load_hf_dataset_to_numpy(hf_dataset: str, split, img_size: int, num_workers:
     # Check if this looks like a local path (contains / or \, or starts with .)
     is_local_path = "/" in hf_dataset or "\\" in hf_dataset or hf_dataset.startswith(".")
     if resize != "linear" and not (is_local_path and Path(hf_dataset).is_dir()):
-        raise ValueError("resize='nearest' needs a local dataset folder")
+        raise ValueError(f"resize={resize!r} needs a local dataset folder")
     if (only is not None or not isinstance(split, str)) and not (is_local_path and Path(hf_dataset).is_dir()):
         raise ValueError("a list of file names or of splits needs a local dataset folder")
 
@@ -1061,7 +1119,7 @@ class EMAModel:
 # ============================================================================
 
 from model import create_model, create_inference_model
-from losses import gaussian_1d_targets
+from losses import edge_exact_targets, gaussian_1d_targets
 from metrics import ValidationMetrics
 from dataset import tf_augment_batch
 
@@ -1196,8 +1254,12 @@ class Trainer:
         gt_x = gt_coords_4x2[:, :, 0]
         gt_y = gt_coords_4x2[:, :, 1]
 
-        target_x = gaussian_1d_targets(gt_x, self.img_size_tf, self.sigma_px, self.label_smoothing_tf)
-        target_y = gaussian_1d_targets(gt_y, self.img_size_tf, self.sigma_px, self.label_smoothing_tf)
+        if getattr(self, "fix_edge_target", False):            # train_fast.py --fix_edge_target (no label smoothing)
+            target_x = edge_exact_targets(gt_x, self.img_size_tf, self.sigma_px)
+            target_y = edge_exact_targets(gt_y, self.img_size_tf, self.sigma_px)
+        else:
+            target_x = gaussian_1d_targets(gt_x, self.img_size_tf, self.sigma_px, self.label_smoothing_tf)
+            target_y = gaussian_1d_targets(gt_y, self.img_size_tf, self.sigma_px, self.label_smoothing_tf)
 
         log_pred_x = tf.nn.log_softmax(simcc_x / self.tau, axis=-1)
         log_pred_y = tf.nn.log_softmax(simcc_y / self.tau, axis=-1)

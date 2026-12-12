@@ -736,44 +736,115 @@ def tf_perspective_batch_fast(images, coords, has_doc, intensity=0.05, fill_valu
     return transformed_images, tf.clip_by_value(transformed_coords, 0.0, 1.0)
 
 
-def tf_augment_batch(images, coords, has_doc, img_size=224, is_outlier=None, image_norm: str = "imagenet",
-                     rotation_range: float = 0.0, perspective_intensity: float = 0.0,
-                     fast_perspective: bool = False):
+GEOMETRY_CANDIDATES = 8            # transforms drawn per image by tf_geometry_composed before falling back to none
+MIN_FIRST_CORNER_MARGIN = 10.0     # degrees, as synth/make_synthetic.py: smaller and the first corner is ambiguous
+
+
+def canonical_corner_order(quads, reversed_winding=None):
     """
-    Apply augmentation to a batch using TensorFlow ops (runs on GPU).
-
-    This is MUCH faster than PIL augmentations because it runs on GPU.
-    Uses fully vectorized operations for maximum speed.
-
-    Args:
-        images: [B, H, W, 3] float32 tensor (already normalized)
-        coords: [B, 8] float32 tensor
-        has_doc: [B] float32 tensor
-        img_size: Image size
-        is_outlier: [B] float32 tensor (1.0 for outlier, 0.0 for normal) or None
-        image_norm: Normalization mode ('imagenet', 'zero_one', 'raw255')
-        rotation_range: Max rotation angle in degrees (0=disabled)
-        perspective_intensity: Perspective transform intensity (0=disabled, 0.05=mild)
-        fast_perspective: Use tf_perspective_batch_fast (same transform, no per-sample loops)
-
-    Returns:
-        augmented_images: [B, H, W, 3] float32
-        augmented_coords: [B, 8] float32
+    [..., 4, 2] quadrilaterals in normalized coordinates -> the label convention: clockwise on screen, first
+    corner = argmin(x + y) (a cyclic shift). `reversed_winding` ([...] bool) marks quadrilaterals whose order went
+    anticlockwise (a mirror image): their order is reversed first. Also returns the first-corner margin in
+    degrees (synth/make_synthetic.first_corner_margin): the smallest rotation that would change the first corner.
     """
-    batch_size = tf.shape(images)[0]
+    if reversed_winding is not None:
+        quads = tf.where(reversed_winding[..., None, None], tf.gather(quads, [0, 3, 2, 1], axis=-2), quads)
+    first = tf.argmin(tf.reduce_sum(quads, -1), axis=-1, output_type=tf.int32)              # [...]
+    order = (first[..., None] + tf.range(4)) % 4                                            # [..., 4]
+    quads = tf.gather(quads, order, axis=-2, batch_dims=len(quads.shape) - 2)
+    diagonal = tf.constant([1.0, 1.0]) / np.sqrt(2.0)
+    margins = []
+    for j in (1, 3):
+        edge = quads[..., j, :] - quads[..., 0, :]
+        cos = tf.reduce_sum(edge * diagonal, -1) / tf.maximum(tf.norm(edge, axis=-1), 1e-12)
+        margins.append(90.0 - tf.acos(tf.clip_by_value(cos, -1.0, 1.0)) * (180.0 / np.pi))
+    return quads, tf.minimum(margins[0], margins[1])
 
-    norm_mode = (image_norm or "imagenet").lower().strip()
-    if norm_mode in {"zero_one", "0_1", "01"}:
-        clip_min, clip_max = 0.0, 1.0
-        brightness_scale = 1.0
-    elif norm_mode in {"raw255", "0_255", "0255"}:
-        clip_min, clip_max = 0.0, 255.0
-        brightness_scale = 255.0
-    else:
-        # "imagenet" (or unknown): assume roughly standardized inputs
-        clip_min, clip_max = -3.0, 3.0
-        brightness_scale = 1.0
 
+def tf_geometry_composed(images, coords, has_doc, rotation_range=0.0, perspective_intensity=0.0, fill_value=0.0,
+                         candidates=GEOMETRY_CANDIDATES):
+    """
+    Rotation, perspective and horizontal flip of a batch as ONE projective transform per image, applied with the
+    same matrix to the image (one bilinear warp) and to the corners, which therefore never need clipping.
+
+    The transform has the distribution of the recipe's chain (tf_rotate_batch, then tf_perspective_batch_fast,
+    then the flip of tf_augment_batch): rotation uniform in +-rotation_range degrees about the centre, the four
+    frame corners moved by up to perspective_intensity, flip with probability 1/2. For an image with a document,
+    `candidates` transforms are drawn (with 8: five at full strength, then 0.75, 0.5 and 0.25 of it) and
+    the first one is kept that leaves every corner inside the frame and the first corner of the convention
+    unambiguous (margin of at least MIN_FIRST_CORNER_MARGIN degrees). If none does, the image is left as it is.
+    The corners come out in the label convention (canonical_corner_order).
+
+    Coordinates are those of the labels: x in [0, 1] across the image, pixel i covering [i, i+1] / width; the
+    warp is written in pixel-index coordinates (centre of pixel i at i), half a pixel apart.
+
+    Used by train_fast.py --fix_geometry (D1, D18), a temporary option: when its experiment decides, one of the
+    two geometries is removed.
+
+    Returns augmented images [B, H, W, C] and coords [B, 8].
+    """
+    batch = tf.shape(images)[0]
+    h = tf.cast(tf.shape(images)[1], tf.float32)
+    w = tf.cast(tf.shape(images)[2], tf.float32)
+    k = candidates
+    strength = tf.constant([min(1.0, 2.0 * (k - i) / k) for i in range(k)], tf.float32)    # 1 ... 1, 0.75, 0.5, 0.25
+
+    angles = tf.random.uniform([batch, k], -1.0, 1.0) * strength * (rotation_range * np.pi / 180.0)
+    offsets = tf.random.uniform([batch, k, 4, 2], -1.0, 1.0) * perspective_intensity * strength[None, :, None, None]
+    flip = tf.random.uniform([batch]) > 0.5
+
+    zero, one = tf.zeros_like(angles), tf.ones_like(angles)
+    cos, sin = tf.cos(angles), tf.sin(angles)
+    # rotation about (0.5, 0.5): x' = cos (x - .5) - sin (y - .5) + .5, y' = sin (x - .5) + cos (y - .5) + .5
+    rotation = tf.reshape(tf.stack([cos, -sin, 0.5 - 0.5 * cos + 0.5 * sin,
+                                    sin, cos, 0.5 - 0.5 * sin - 0.5 * cos,
+                                    zero, zero, one], -1), [batch, k, 3, 3])
+    # perspective: the unit square onto its corners moved by `offsets` (closed form, as tf_perspective_batch_fast)
+    dst = tf.constant([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])[None, None] + offsets
+    x0, y0, x1, y1 = dst[..., 0, 0], dst[..., 0, 1], dst[..., 1, 0], dst[..., 1, 1]
+    x2, y2, x3, y3 = dst[..., 2, 0], dst[..., 2, 1], dst[..., 3, 0], dst[..., 3, 1]
+    dx1, dx2, sx = x1 - x2, x3 - x2, x0 - x1 + x2 - x3
+    dy1, dy2, sy = y1 - y2, y3 - y2, y0 - y1 + y2 - y3
+    den = dx1 * dy2 - dx2 * dy1
+    g = (sx * dy2 - dx2 * sy) / den
+    hh = (dx1 * sy - sx * dy1) / den
+    perspective = tf.reshape(tf.stack([x1 - x0 + g * x1, x3 - x0 + hh * x3, x0,
+                                       y1 - y0 + g * y1, y3 - y0 + hh * y3, y0,
+                                       g, hh, one], -1), [batch, k, 3, 3])
+    mirror = tf.constant([[-1.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    flip_m = tf.where(flip[:, None, None], mirror[None], tf.eye(3)[None])                  # [B, 3, 3]
+    drawn = tf.matmul(flip_m[:, None], tf.matmul(perspective, rotation))                   # [B, k, 3, 3]
+    transforms = tf.concat([drawn, tf.tile(tf.eye(3)[None, None], [batch, 1, 1, 1])], 1)   # + none: [B, k+1, 3, 3]
+
+    # the corners under every candidate, in the convention
+    corners = tf.reshape(coords, [-1, 1, 4, 2])
+    homogeneous = tf.concat([corners, tf.ones_like(corners[..., :1])], -1)                 # [B, 1, 4, 3]
+    moved = tf.matmul(homogeneous, transforms, transpose_b=True)                           # [B, k+1, 4, 3]
+    moved = moved[..., :2] / moved[..., 2:]
+    mirrored = tf.concat([tf.tile(flip[:, None], [1, k]), tf.zeros([batch, 1], tf.bool)], 1)
+    ordered, margin = canonical_corner_order(moved, mirrored)
+    inside = tf.reduce_all((moved >= 0.0) & (moved <= 1.0), axis=[-2, -1])
+    accepted = inside & (margin >= MIN_FIRST_CORNER_MARGIN)
+    accepted = accepted | (tf.reshape(has_doc, [-1, 1]) <= 0.5)                           # no document: the first draw
+    accepted = tf.concat([accepted[:, :k], tf.ones([batch, 1], tf.bool)], 1)               # none: always possible
+    choice = tf.argmax(tf.cast(accepted, tf.int32), axis=1, output_type=tf.int32)         # the first accepted
+    transform = tf.gather(transforms, choice, batch_dims=1)                                # [B, 3, 3]
+    chosen = tf.gather(tf.concat([ordered[:, :k], corners], 1), choice, batch_dims=1)      # none: the label as it was
+    out_coords = tf.where(tf.reshape(has_doc, [-1, 1]) > 0.5, tf.reshape(chosen, [-1, 8]), coords)
+
+    # the image: output pixel index -> normalized -> inverse transform -> source pixel index
+    to_index = tf.stack([tf.stack([w, 0.0, -0.5]), tf.stack([0.0, h, -0.5]), tf.constant([0.0, 0.0, 1.0])])
+    to_norm = tf.linalg.inv(to_index)
+    sample = tf.matmul(to_index[None], tf.matmul(tf.linalg.inv(transform), to_norm[None]))
+    sample = tf.reshape(sample / sample[:, 2:, 2:], [-1, 9])[:, :8]
+    out_images = tf.raw_ops.ImageProjectiveTransformV3(
+        images=images, transforms=sample, output_shape=tf.shape(images)[1:3],
+        interpolation="BILINEAR", fill_mode="CONSTANT", fill_value=fill_value)
+    return out_images, out_coords
+
+
+def _photometric(images, batch_size, brightness_scale, is_outlier=None):
+    """Brightness, contrast and saturation, drawn per sample, in the value space of `images` (see tf_augment_batch)."""
     # Define augmentation strengths (normal vs outlier)
     # Normal: brightness=0.2, contrast=0.8-1.2, saturation=0.85-1.15
     # Outlier: brightness=0.3, contrast=0.7-1.3, saturation=0.8-1.2
@@ -809,7 +880,67 @@ def tf_augment_batch(images, coords, has_doc, img_size=224, is_outlier=None, ima
     sat_factor = tf.reshape(sat_factor, [batch_size, 1, 1, 1])
     gray = tf.reduce_mean(images, axis=-1, keepdims=True)
     gray = tf.tile(gray, [1, 1, 1, 3])
-    images = gray + sat_factor * (images - gray)
+    return gray + sat_factor * (images - gray)
+
+
+def tf_photometric_batch01(images01):
+    """
+    Brightness, contrast and saturation of the recipe on RGB images in [0, 1], before the ImageNet normalization,
+    then clipped to [0, 1]: brightness +-0.2 of the full range (+-51 levels), contrast 0.8-1.2 around the mean of
+    the image, saturation 0.85-1.15 around the grey of each pixel. A grey image stays grey.
+
+    The same nominal ranges as tf_augment_batch, which applies them after the normalization (about 4 times weaker
+    brightness, a colour cast, values outside the range of the int8 input). Used by train_fast.py
+    --fix_photometry, a temporary option: when its experiment decides, one of the two places is removed.
+    """
+    return tf.clip_by_value(_photometric(images01, tf.shape(images01)[0], 1.0), 0.0, 1.0)
+
+
+def tf_augment_batch(images, coords, has_doc, img_size=224, is_outlier=None, image_norm: str = "imagenet",
+                     rotation_range: float = 0.0, perspective_intensity: float = 0.0,
+                     fast_perspective: bool = False, photometric: bool = True, composed_geometry: bool = False):
+    """
+    Apply augmentation to a batch using TensorFlow ops (runs on GPU).
+
+    This is MUCH faster than PIL augmentations because it runs on GPU.
+    Uses fully vectorized operations for maximum speed.
+
+    Args:
+        images: [B, H, W, 3] float32 tensor (already normalized)
+        coords: [B, 8] float32 tensor
+        has_doc: [B] float32 tensor
+        img_size: Image size
+        is_outlier: [B] float32 tensor (1.0 for outlier, 0.0 for normal) or None
+        image_norm: Normalization mode ('imagenet', 'zero_one', 'raw255')
+        rotation_range: Max rotation angle in degrees (0=disabled)
+        perspective_intensity: Perspective transform intensity (0=disabled, 0.05=mild)
+        fast_perspective: Use tf_perspective_batch_fast (same transform, no per-sample loops)
+        photometric: brightness, contrast and saturation here, in the space of image_norm (False: the caller
+            applied them before the normalization, tf_photometric_batch01)
+        composed_geometry: rotation, perspective and flip as one transform that keeps the document corners in
+            the frame, labels in the corner order convention (tf_geometry_composed), instead of three warps that
+            clip the labels
+
+    Returns:
+        augmented_images: [B, H, W, 3] float32
+        augmented_coords: [B, 8] float32
+    """
+    batch_size = tf.shape(images)[0]
+
+    norm_mode = (image_norm or "imagenet").lower().strip()
+    if norm_mode in {"zero_one", "0_1", "01"}:
+        clip_min, clip_max = 0.0, 1.0
+        brightness_scale = 1.0
+    elif norm_mode in {"raw255", "0_255", "0255"}:
+        clip_min, clip_max = 0.0, 255.0
+        brightness_scale = 255.0
+    else:
+        # "imagenet" (or unknown): assume roughly standardized inputs
+        clip_min, clip_max = -3.0, 3.0
+        brightness_scale = 1.0
+
+    if photometric:
+        images = _photometric(images, batch_size, brightness_scale, is_outlier)
 
     # Determine fill value for geometric transforms based on normalization
     if norm_mode in {"zero_one", "0_1", "01"}:
@@ -819,42 +950,45 @@ def tf_augment_batch(images, coords, has_doc, img_size=224, is_outlier=None, ima
     else:
         fill_value = 0.0  # ~Gray for ImageNet normalized (mean is ~0)
 
-    # Random rotation (if enabled)
-    if rotation_range > 0:
-        images, coords = tf_rotate_batch(images, coords, has_doc, rotation_range, fill_value)
+    if composed_geometry:
+        images, coords = tf_geometry_composed(images, coords, has_doc, rotation_range, perspective_intensity, fill_value)
+    else:
+        # Random rotation (if enabled)
+        if rotation_range > 0:
+            images, coords = tf_rotate_batch(images, coords, has_doc, rotation_range, fill_value)
 
-    # Random perspective transform (if enabled)
-    if perspective_intensity > 0:
-        perspective = tf_perspective_batch_fast if fast_perspective else tf_perspective_batch
-        images, coords = perspective(images, coords, has_doc, perspective_intensity, fill_value)
+        # Random perspective transform (if enabled)
+        if perspective_intensity > 0:
+            perspective = tf_perspective_batch_fast if fast_perspective else tf_perspective_batch
+            images, coords = perspective(images, coords, has_doc, perspective_intensity, fill_value)
 
-    # Random horizontal flip (vectorized)
-    flip_mask = tf.random.uniform([batch_size]) > 0.5
-    flip_mask_img = tf.reshape(flip_mask, [batch_size, 1, 1, 1])
+        # Random horizontal flip (vectorized)
+        flip_mask = tf.random.uniform([batch_size]) > 0.5
+        flip_mask_img = tf.reshape(flip_mask, [batch_size, 1, 1, 1])
 
-    # Flip images
-    images_flipped = tf.reverse(images, axis=[2])  # Flip width dimension
-    images = tf.where(flip_mask_img, images_flipped, images)
+        # Flip images
+        images_flipped = tf.reverse(images, axis=[2])  # Flip width dimension
+        images = tf.where(flip_mask_img, images_flipped, images)
 
-    # Flip coordinates (vectorized)
-    # coords format: [x0,y0,x1,y1,x2,y2,x3,y3] = [TL,TR,BR,BL]
-    # After horizontal flip: TL<->TR, BL<->BR, and x = 1 - x
-    flip_mask_coord = tf.cast(tf.reshape(flip_mask, [batch_size, 1]), tf.float32)
-    has_doc_mask = tf.cast(tf.reshape(has_doc > 0.5, [batch_size, 1]), tf.float32)
-    should_flip_coords = flip_mask_coord * has_doc_mask  # [B, 1]
+        # Flip coordinates (vectorized)
+        # coords format: [x0,y0,x1,y1,x2,y2,x3,y3] = [TL,TR,BR,BL]
+        # After horizontal flip: TL<->TR, BL<->BR, and x = 1 - x
+        flip_mask_coord = tf.cast(tf.reshape(flip_mask, [batch_size, 1]), tf.float32)
+        has_doc_mask = tf.cast(tf.reshape(has_doc > 0.5, [batch_size, 1]), tf.float32)
+        should_flip_coords = flip_mask_coord * has_doc_mask  # [B, 1]
 
-    # Original coords: [x0,y0,x1,y1,x2,y2,x3,y3]
-    # Flipped coords:  [1-x1,y1,1-x0,y0,1-x3,y3,1-x2,y2]
-    x0, y0, x1, y1, x2, y2, x3, y3 = tf.unstack(coords, axis=1)
+        # Original coords: [x0,y0,x1,y1,x2,y2,x3,y3]
+        # Flipped coords:  [1-x1,y1,1-x0,y0,1-x3,y3,1-x2,y2]
+        x0, y0, x1, y1, x2, y2, x3, y3 = tf.unstack(coords, axis=1)
 
-    coords_flipped = tf.stack([
-        1.0 - x1, y1,  # new TL = old TR with flipped x
-        1.0 - x0, y0,  # new TR = old TL with flipped x
-        1.0 - x3, y3,  # new BR = old BL with flipped x
-        1.0 - x2, y2,  # new BL = old BR with flipped x
-    ], axis=1)
+        coords_flipped = tf.stack([
+            1.0 - x1, y1,  # new TL = old TR with flipped x
+            1.0 - x0, y0,  # new TR = old TL with flipped x
+            1.0 - x3, y3,  # new BR = old BL with flipped x
+            1.0 - x2, y2,  # new BL = old BR with flipped x
+        ], axis=1)
 
-    coords = coords * (1.0 - should_flip_coords) + coords_flipped * should_flip_coords
+        coords = coords * (1.0 - should_flip_coords) + coords_flipped * should_flip_coords
 
     # Clip values
     images = tf.clip_by_value(images, clip_min, clip_max)

@@ -49,6 +49,48 @@ def gaussian_1d_targets(coords_01, bins=224, sigma_px=2.0, label_smoothing=0.0):
     return gauss
 
 
+def edge_exact_targets(coords_01, bins=224, sigma_px=2.0, iterations=32):
+    """
+    1D Gaussian targets whose expected bin is exactly the label, up to the border.
+
+    gaussian_1d_targets cuts the Gaussian at the first and last bin and renormalizes it: near the border the cut
+    side loses its mass and the expected bin, which is what the soft-argmax decoding of the model and of the app
+    returns (sum of p_i * i / (bins - 1)), falls inward (about 2 px with sigma 3 for a corner on the border).
+    Here the Gaussian keeps its shape and width but its centre moves outward until the mean of the cut and
+    renormalized Gaussian equals the label: the centre is found by bisection (the mean grows with the centre).
+    Away from the border the centre is the label and the target is that of gaussian_1d_targets. A label on the
+    border itself gets (up to 1e-4 bins) all the mass on the border bin.
+
+    Used by train_fast.py --fix_edge_target, a temporary option: when its experiment decides, one of the two
+    target functions is removed.
+
+    Args:
+        coords_01: [B, 4] coordinates in [0, 1] for one axis
+        bins: number of bins; bin i is at i / (bins - 1)
+        sigma_px: Gaussian sigma in bins
+
+    Returns:
+        targets: [B, 4, bins], each summing to 1
+    """
+    last = tf.cast(bins - 1, tf.float32)
+    label = tf.cast(coords_01, tf.float32) * last
+    positions = tf.cast(tf.range(bins), tf.float32)
+    sigma = tf.cast(sigma_px, tf.float32)
+
+    def target(centre):
+        # softmax of the log-Gaussian: a centre far outside the bins underflows exp(), its softmax does not
+        return tf.nn.softmax(-0.5 * tf.square(positions - centre[..., None]) / (sigma * sigma), axis=-1)
+
+    low = tf.zeros_like(label) - 30.0 * sigma
+    high = tf.zeros_like(label) + last + 30.0 * sigma
+    for _ in range(iterations):
+        middle = 0.5 * (low + high)
+        below = tf.reduce_sum(target(middle) * positions, axis=-1) < label
+        low = tf.where(below, middle, low)
+        high = tf.where(below, high, middle)
+    return target(0.5 * (low + high))
+
+
 class SimCCLoss(keras.layers.Layer):
     """
     SimCC Loss using cross-entropy with soft Gaussian targets.

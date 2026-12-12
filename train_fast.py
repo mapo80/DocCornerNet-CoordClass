@@ -31,6 +31,10 @@ of the data it trained on (test_train_record.py).
 val (validation) and val_synth of the dataset (the split lists of splits/, e.g. splits/v2_1), instead of the
 split folders; --extra_data adds the subfolders of another folder (synthetic splits kept apart from the dataset).
 
+--fix_photometry, --fix_edge_target, --fix_resize, --fix_geometry: temporary options, one correction of "gradino 1"
+each, off by default (train_recipe.sh: FIX_* variables; test_recipe_fixes.py). --small_doc_repeat K, temporary too:
+the small real documents K times per training epoch (train_recipe.sh: SMALL_DOC_REPEAT).
+
 Extra options: --log_every, --cache_dir, --seed, --train_list, --val_list, --extra_data, and two whose best value
 depends on the GPU
 (bench_speed.sh measures them; the result is the same, test_train_speed.py):
@@ -97,7 +101,7 @@ import tensorflow as tf
 from tensorflow import keras
 from tqdm import tqdm
 
-from dataset import tf_augment_batch
+from dataset import tf_augment_batch, tf_photometric_batch01
 from metrics import compute_polygon_iou
 from train_ultra import (
     IMAGENET_MEAN_TF,
@@ -258,14 +262,15 @@ def load_split(args, role, split, resize="linear", names=None):
     folders (list_folders) and of their rows. Rows not listed are dropped as each shard is read, before
     decoding. With --cache_dir the arrays are kept on disk, under a key that includes the list and the files
     of --extra_data.
-    resize: "linear" (bilinear) or "nearest" (as the application does: train_ultra.nearest_resize).
+    resize: "linear" (bilinear), "nearest" (as the old application: train_ultra.nearest_resize) or "app" (as the
+    application now: train_ultra.app_resize, --fix_resize). Each has its own cache folder.
     """
     def decode():
         if args.hf_dataset:
             source = split if names is None else list_folders(args.hf_dataset, args.extra_data)
             return load_hf_dataset_to_numpy(args.hf_dataset, source, args.img_size, args.num_workers, resize, names)
         if resize != "linear" or names is not None:
-            raise ValueError("resize='nearest' and lists of file names need --hf_dataset")
+            raise ValueError(f"resize={resize!r} and lists of file names need --hf_dataset")
         return load_dataset_fast(args.data_root, split, args.img_size, args.num_workers)
 
     if not args.cache_dir:
@@ -355,7 +360,33 @@ def usable_iou(pred_coords, gt_coords, scores, has_doc):
     return float(value.mean())
 
 
-def make_dataset(images, coords, has_doc, batch_size, training, group=1, device=None):
+SMALL_DOC_AREA, MEDIUM_DOC_AREA = 0.10, 0.20       # --small_doc_repeat: area bands, fraction of the frame
+
+
+def label_areas(coords, has_doc):
+    """Area of each label quadrilateral as a fraction of the frame (shoelace on the [0,1] corners); 0 for empty scenes."""
+    quads = np.asarray(coords, np.float64).reshape(-1, 4, 2)
+    x, y = quads[..., 0], quads[..., 1]
+    area = 0.5 * np.abs(np.sum(x * np.roll(y, -1, 1) - np.roll(x, -1, 1) * y, 1))
+    return np.where(np.asarray(has_doc).reshape(-1) != 0, area, 0.0)
+
+
+def small_doc_repeats(coords, has_doc, names, k):
+    """
+    --small_doc_repeat K: how many times each training sample appears in an epoch. Real documents under 10% of
+    the frame K times, between 10% and 20% round(sqrt(K)) times (halfway, on a log scale, between 1 and K), every
+    other sample once. Synthetic images (file name containing "synth", as every synthetic image of the dataset and
+    of the v2.1 extra folders is named) are not repeated: the option is about the few small real photos.
+    """
+    area = label_areas(coords, has_doc)
+    real = np.array(["synth" not in n for n in names]) & (np.asarray(has_doc).reshape(-1) != 0)
+    counts = np.ones(len(area), np.int64)
+    counts[real & (area >= SMALL_DOC_AREA) & (area < MEDIUM_DOC_AREA)] = int(round(np.sqrt(k)))
+    counts[real & (area < SMALL_DOC_AREA)] = k
+    return counts
+
+
+def make_dataset(images, coords, has_doc, batch_size, training, group=1, device=None, repeats=None):
     """
     Batches of (indices, uint8 images, coords, has_doc), gathered from tensors held in host memory.
 
@@ -363,6 +394,8 @@ def make_dataset(images, coords, has_doc, batch_size, training, group=1, device=
     Images are left uint8: they are normalized on the GPU inside the step.
     Training: a new full permutation per epoch, incomplete last batch dropped, and the batches of one
     optimizer step delivered together with a leading dimension (`group` batches, fewer in the last one).
+    With `repeats` (training only, --small_doc_repeat) sample i is repeat[i] times in the permutation: its copies
+    are separate samples of the epoch, each augmented on its own, all with the index i (one hard-sample entry).
     Validation: in order, all samples, no leading dimension.
     With `device` (the GPU) the batches are copied there by a background thread, ahead of the step that
     uses them; otherwise the copy happens inside the step, which waits for it.
@@ -375,7 +408,13 @@ def make_dataset(images, coords, has_doc, batch_size, training, group=1, device=
         with tf.device("/CPU:0"):
             return idx, tf.gather(images_t, idx), tf.gather(coords_t, idx), tf.gather(has_doc_t, idx)
 
-    ds = tf.data.Dataset.range(n)
+    if repeats is None:
+        ds = tf.data.Dataset.range(n)
+    else:
+        assert training, "repeats are for the training split only"
+        order = np.repeat(np.arange(n, dtype=np.int64), repeats)
+        n = len(order)
+        ds = tf.data.Dataset.from_tensor_slices(order)
     if training:
         ds = ds.shuffle(n, reshuffle_each_iteration=True)
     ds = ds.batch(batch_size, drop_remainder=training)
@@ -389,8 +428,12 @@ def make_dataset(images, coords, has_doc, batch_size, training, group=1, device=
 
 def normalize(images_u8):
     """uint8 RGB -> ImageNet-normalized float32, as FastDataset._normalize_batch in train_ultra.py."""
-    images = tf.cast(images_u8, tf.float32) / 255.0
-    return (images - IMAGENET_MEAN_TF) / IMAGENET_STD_TF
+    return normalize01(tf.cast(images_u8, tf.float32) / 255.0)
+
+
+def normalize01(images01):
+    """RGB in [0, 1] -> ImageNet-normalized."""
+    return (images01 - IMAGENET_MEAN_TF) / IMAGENET_STD_TF
 
 
 def batch_metrics(coords_pred, coords_gt, has_doc, img_size):
@@ -552,12 +595,17 @@ class FastLoop:
     def _prepare(self, images_u8, coords, has_doc):
         """The input of one batch: normalization, augmentation, mixup."""
         args = self.args
-        images = normalize(images_u8)
+        before = args.augment and getattr(args, "fix_photometry", False)      # --fix_photometry
+        if before:
+            images = normalize01(tf_photometric_batch01(tf.cast(images_u8, tf.float32) / 255.0))
+        else:
+            images = normalize(images_u8)
         if args.augment:
             images, coords = tf_augment_batch(
                 images, coords, has_doc, args.img_size, image_norm="imagenet",
                 rotation_range=args.rotation_range, perspective_intensity=args.perspective_intensity,
-                fast_perspective=True,
+                fast_perspective=True, photometric=not before,
+                composed_geometry=getattr(args, "fix_geometry", False),           # --fix_geometry
             )
         if args.mixup_alpha > 0:
             images, coords, has_doc = self.trainer.apply_mixup(images, coords, has_doc)
@@ -731,7 +779,8 @@ def build_model(args):
     )
 
 
-def main():
+def build_fast_parser():
+    """The options of train_ultra.py and those of this script."""
     parser = build_parser()
     parser.description = "Training of train_ultra.py with the per-step work moved off Python"
     parser.add_argument("--log_every", type=int, default=20,
@@ -758,7 +807,40 @@ def main():
     parser.add_argument("--extra_data", type=str, default=None,
                         help="Folder of more parquet folders, kept apart from the dataset (e.g. synthetic splits): "
                              "the lists also take their rows from each of its subfolders. With --train_list")
+    # Corrections of "gradino 1" (geometry and conventions), one option each, off by default (the recipe as it was).
+    # Temporary: each is trained alone against the base (2 seeds); when its experiment decides, the winning variant
+    # becomes the only behaviour and the option is removed.
+    temporary = " Temporary option: trained alone against the base; when the experiment decides, the winner becomes the only behaviour and the option is removed"
+    parser.add_argument("--fix_photometry", action="store_true",
+                        help="D13: brightness, contrast and saturation on the RGB values in [0,1], before the ImageNet "
+                             "normalization, same nominal ranges (otherwise after it: brightness about 4 times weaker, a colour "
+                             "cast, values outside the range of the int8 input)." + temporary)
+    parser.add_argument("--fix_edge_target", action="store_true",
+                        help="D2: SimCC targets whose expected bin is exactly the label up to the border (losses.edge_exact_targets: "
+                             "the Gaussian moves outward instead of being cut and renormalized, which puts the decoded corner "
+                             "about 2 px inside the frame near the border). Not with --label_smoothing." + temporary)
+    parser.add_argument("--fix_resize", action="store_true",
+                        help="D3: training and validation images resized exactly as the app makes its model input "
+                             "(train_ultra.app_resize: frame with the long edge at 720 px, bilinear without antialias, then "
+                             "Pillow's antialiased bilinear to --img_size), instead of OpenCV bilinear for training and "
+                             "--val_resize for validation. Own cache folder (suffix _app). Replaces --val_resize." + temporary)
+    parser.add_argument("--fix_geometry", action="store_true",
+                        help="D1 and D18: rotation, perspective and flip as one transform for image and corners "
+                             "(dataset.tf_geometry_composed): one warp, a transform that would take a corner out of the "
+                             "frame or make the first corner ambiguous (margin under 10 degrees) is drawn again, weaker, "
+                             "or not applied, and the corners come out clockwise from argmin(x+y). Otherwise two warps "
+                             "that clip the corners to the frame (about 13%% of the documents per epoch) and keep their "
+                             "order whatever the rotation did." + temporary)
+    parser.add_argument("--small_doc_repeat", type=int, default=1,
+                        help="K: in every training epoch the real documents under 10%% of the frame appear K times and "
+                             "those between 10%% and 20%% round(sqrt(K)) times, each copy augmented on its own; the epoch "
+                             "grows accordingly. Synthetic images and validation untouched. 1 = off." + temporary)
     parser.set_defaults(num_workers=CPUS)
+    return parser
+
+
+def main():
+    parser = build_fast_parser()
     args = parser.parse_args()
 
     if args.download_hf:
@@ -768,6 +850,10 @@ def main():
     local_dataset = bool(args.hf_dataset and Path(args.hf_dataset).is_dir())
     if args.val_resize != "linear" and not local_dataset:
         parser.error("--val_resize nearest needs --hf_dataset with a local dataset folder")
+    if args.fix_resize and args.val_resize != "linear":
+        parser.error("--fix_resize resizes the validation images as the app does: it replaces --val_resize")
+    if args.fix_resize and not local_dataset:
+        parser.error("--fix_resize needs --hf_dataset with a local dataset folder")
     if (args.train_list is None) != (args.val_list is None):
         parser.error("--train_list and --val_list go together (one list without the other would mix a list and a split)")
     if args.train_list and not local_dataset:
@@ -778,6 +864,10 @@ def main():
         parser.error(f"--extra_data: {args.extra_data} is not a folder")
     if args.output_dir is None:
         parser.error("--output_dir is required")
+    if args.small_doc_repeat < 1:
+        parser.error("--small_doc_repeat must be 1 (off) or more")
+    if args.fix_edge_target and args.label_smoothing > 0:
+        parser.error("--fix_edge_target makes the expected bin equal to the label; the uniform part of --label_smoothing would move it again")
     if args.data_root is not None and args.val_split == "validation":
         args.val_split = "val"
     train_names = val_names = None
@@ -818,16 +908,26 @@ def main():
     print("\n" + "=" * 80 + "\nLoading datasets...\n" + "=" * 80, flush=True)
     # One split at a time: building the dataset copies the images once, so the numpy copy is freed first.
     # run.data.splits: per role, where the rows come from and the hash of their names in the order of the arrays
-    train_images, train_coords, train_has_doc, loaded = load_split(args, "train", args.train_split, names=train_names)
+    train_resize = "app" if args.fix_resize else "linear"
+    train_images, train_coords, train_has_doc, loaded = load_split(args, "train", args.train_split, resize=train_resize, names=train_names)
     n_train = len(train_images)
     run["data"]["splits"]["train"] = {"from": f"list {args.train_list}" if args.train_list else f"split {args.train_split}", "rows": n_train,
                                       "documents": int(np.sum(train_has_doc)), "names_sha256": names_digest(loaded)}
+    repeats, n_epoch = None, n_train
+    if args.small_doc_repeat > 1:                                                     # --small_doc_repeat
+        repeats = small_doc_repeats(train_coords, train_has_doc, loaded, args.small_doc_repeat)
+        n_epoch = int(repeats.sum())
+        bands = {f"x{c}": int(np.sum(repeats == c)) for c in sorted(set(repeats.tolist()))}
+        run["data"]["splits"]["train"]["small_doc_repeat"] = {"samples_per_epoch": n_epoch, "rows_by_repeat": bands}
+        print(f"--small_doc_repeat {args.small_doc_repeat}: rows by repeat {bands}, {n_epoch} samples per epoch "
+              f"instead of {n_train} (+{n_epoch / n_train - 1:.1%})", flush=True)
     device = "/GPU:0" if platform == "cuda" else None
     train_ds = make_dataset(train_images, train_coords.astype(np.float32), train_has_doc.astype(np.float32),
-                            args.batch_size, training=True, group=loop_group(args), device=device)
+                            args.batch_size, training=True, group=loop_group(args), device=device, repeats=repeats)
     del train_images, train_coords, train_has_doc
     gc.collect()
-    val_images, val_coords, val_has_doc, loaded = load_split(args, "val", args.val_split, resize=args.val_resize, names=val_names)
+    val_resize = "app" if args.fix_resize else args.val_resize
+    val_images, val_coords, val_has_doc, loaded = load_split(args, "val", args.val_split, resize=val_resize, names=val_names)
     n_val = len(val_images)
     run["data"]["splits"]["val"] = {"from": f"list {args.val_list}" if args.val_list else f"split {args.val_split}", "rows": n_val,
                                     "documents": int(np.sum(val_has_doc)), "names_sha256": names_digest(loaded)}
@@ -836,7 +936,7 @@ def main():
     val_ds = make_dataset(val_images, val_coords, val_has_doc, args.batch_size, training=False, device=device)
     del val_images
     gc.collect()
-    train_steps = n_train // args.batch_size
+    train_steps = n_epoch // args.batch_size
     val_steps = (n_val + args.batch_size - 1) // args.batch_size
     print(f"Train: {n_train} images, {train_steps} steps of {args.batch_size}. Val: {n_val} images.", flush=True)
 
@@ -859,6 +959,7 @@ def main():
         rotation_range=args.rotation_range, perspective_intensity=args.perspective_intensity,
     )
     trainer.hard_weight_on_score = args.hard_mining_score
+    trainer.fix_edge_target = args.fix_edge_target
     loop = FastLoop(model, optimizer, trainer, args, n_train, mixed_precision)
 
     hard_start_epoch = int(args.epochs * args.hard_mining_start)
@@ -874,6 +975,9 @@ def main():
           f"{loop_group(args)} batches per graph call, step {'compiled with XLA' if args.jit else 'not compiled'}", flush=True)
     print(f"augment={args.augment} rotation={args.rotation_range} perspective={args.perspective_intensity} "
           f"mixup={args.mixup_alpha} ema={args.ema_decay} hard_mining={args.hard_mining} lr_schedule={args.lr_schedule}", flush=True)
+    fixes = [k for k in ("fix_photometry", "fix_edge_target", "fix_resize", "fix_geometry") if getattr(args, k)]
+    print(f"gradino-1 options: {' '.join('--' + k for k in fixes) or 'none'}; use_gau={args.use_gau}; "
+          f"small_doc_repeat={args.small_doc_repeat}", flush=True)
     print("The first steps of epoch 1 include the graph compilation.", flush=True)
     print("=" * 80, flush=True)
 

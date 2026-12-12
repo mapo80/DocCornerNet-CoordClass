@@ -72,7 +72,7 @@ fi
 
 step "Dataset in $W/DocCornerDataset"
 hf download "$DATASET" --repo-type dataset --local-dir "$W/DocCornerDataset" \
-    --include "*.parquet" --include "*.json" --include "*.jsonl" --include "*.md" --quiet
+    --include "*.parquet" --include "*.json" --include "*.jsonl" --include "*.md" --include "v2_1_extra/*/names.txt" --quiet
 for split in train val test test_reviewed val_synth; do
     shards=$(find "$W/DocCornerDataset/$split" -name '*.parquet' 2>/dev/null | wc -l | tr -d ' ')
     printf "%-14s %s shard(s)\n" "$split" "$shards"
@@ -85,7 +85,8 @@ mv "$W/DocCornerDataset/v2_1_extra" "$W/DocCornerDataset_v2_1_extra"
 for split in train_synth val_synth control_synth; do
     shards=$(find "$W/DocCornerDataset_v2_1_extra/$split" -name '*.parquet' 2>/dev/null | wc -l | tr -d ' ')
     printf "%-14s %s shard(s)\n" "$split" "$shards"
-    [ "$shards" -gt 0 ] || { echo "the folder v2_1_extra/$split was not downloaded"; exit 1; }
+    [ "$shards" -gt 0 ] && [ -f "$W/DocCornerDataset_v2_1_extra/$split/names.txt" ] \
+        || { echo "the folder v2_1_extra/$split was not downloaded whole"; exit 1; }
 done
 
 step "TensorFlow on the GPU"
