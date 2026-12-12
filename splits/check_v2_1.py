@@ -1,9 +1,12 @@
 """
-Checks of the lists of split v2.1 against the dataset, written apart from make_v2_1.py (nothing imported from
-it): exits with 1 and names the offending files if any check fails.
+Checks of the lists of split v2.1 against the dataset and the folder of the synthetic images made for the
+split (<extra_dir>: train_synth, val_synth, control_synth), written apart from make_v2_1.py (nothing imported from it): exits
+with 1 and names the offending files if any check fails.
 
-  - every name is a row of the dataset: train, val and control in the folders train, val or val_synth;
-    test_clean and test_seen in test, together all of it, once;
+  - every name is a row: train there or in <extra_dir>/train_synth, control in the folders train or val of the
+    dataset, val there or in <extra_dir>/val_synth, control_synth in <extra_dir>/control_synth; test_clean and
+    test_seen in test, together all of it, once;
+  - every list has the names and the MD5 written in summary.json;
   - no name in two lists, no name twice in a list;
   - control.txt is the approved control set;
   - no group of related images (relations/groups.tsv) has members in two of train, val, control; the groups
@@ -11,12 +14,18 @@ it): exits with 1 and names the offending files if any check fails.
   - no image bytes (SHA-1) in two lists, nor twice in train or in val;
   - in train and val no copy of an image whose copies have labels more than one pixel at 224 apart;
   - nothing of the control's groups but the control, nothing of its halo, in train or val;
-  - every synthetic image is in the list of all its sources' groups (train for train, val for val_synth),
-    none of its sources is in the halo of the control;
-  - the dataset is the one the lists were made from (summary.json: fingerprint of every row);
+  - no synthetic image of the old generator (the dataset's train and val_synth) in any list;
+  - the images of excluded.tsv (beside the lists) in no list;
+  - the synthetic images of <extra_dir>: rows, provenance.jsonl and names.txt name the same images; every
+    image of train_synth is in train.txt and in no other list, with all its sources (the *_photo fields of
+    provenance.jsonl) among the real images of train.txt; the same for val_synth and val.txt, and for
+    control_synth in control_synth.txt with its sources in control.txt;
+  - corner order (clockwise on screen, first corner = argmin(x + y) in normalised coordinates) of every
+    document of train.txt and of every synthetic document of <extra_dir> in a list;
+  - the dataset and <extra_dir> are those the lists were made from (summary.json: fingerprints of every row);
   - with --twice DIR: make_v2_1.py run twice (different PYTHONHASHSEED) writes the same lists, byte for byte.
 
-    python splits/check_v2_1.py <dataset_dir> [--twice <scratch_dir>]
+    python splits/check_v2_1.py <dataset_dir> <extra_dir> [--twice <scratch_dir>]
 """
 import argparse
 import collections
@@ -32,7 +41,11 @@ import numpy as np
 import pyarrow.parquet as pq
 
 HERE = Path(__file__).resolve().parent
-LISTS = ("train", "val", "control", "test_clean", "test_seen")
+LISTS = ("train", "val", "control", "control_synth", "test_clean", "test_seen")
+# folder of <extra_dir> -> (the list its images are in, the list of its sources)
+EXTRA = {"train_synth": ("train", "train"), "val_synth": ("val", "val"), "control_synth": ("control_synth", "control")}
+FOLDERS = {"train": ("train", "val", "extra/train_synth"), "val": ("train", "val", "extra/val_synth"), "control": ("train", "val"),
+           "control_synth": ("extra/control_synth",), "test_clean": ("test",), "test_seen": ("test",)}
 CONTROL_MD5 = "7c9622339bea0ad1c423cb662b74a27e"      # control_set.txt as approved on 2026-12-11
 CORNERS = [f"corner_{c}_{a}" for c in ("tl", "tr", "br", "bl") for a in ("x", "y")]
 TOLERANCE = 1 / 224
@@ -41,6 +54,7 @@ TOLERANCE = 1 / 224
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("dataset", type=Path)
+    ap.add_argument("extra", type=Path, help="the folder of the synthetic images made for the split (train_synth, val_synth, control_synth)")
     ap.add_argument("--splits", type=Path, default=HERE / "v2_1")
     ap.add_argument("--twice", type=Path, default=None, help="scratch folder: regenerate twice and compare")
     args = ap.parse_args()
@@ -61,30 +75,49 @@ def main():
         problem("names in two lists or twice in a list", [f"{n} {ks}" for n, ks in twice.items()])
     if hashlib.md5(raw["control"].encode()).hexdigest() != CONTROL_MD5:
         problem("control.txt is not the approved control set")
+    summary = json.loads((args.splits / "summary.json").read_text())
+    for k in LISTS:
+        written = summary["lists"].get(k, {})
+        if len(lists[k]) != written.get("names"):
+            problem(f"{k}.txt: {len(lists[k])} names, summary.json says {written.get('names')}")
+        elif hashlib.md5(raw[k].encode()).hexdigest() != written.get("md5"):
+            problem(f"{k}.txt: not the list of summary.json (MD5)")
 
     # ---------------------------------------------------------------- the dataset, one batch at a time
     folder_of, sha, neg, xy = {}, {}, {}, {}
-    fp = []
-    for folder in ("train", "val", "val_synth", "test"):
-        for shard in sorted((args.dataset / folder).glob("*.parquet")):
-            for b in pq.ParquetFile(shard).iter_batches(batch_size=250, columns=["filename", "is_negative", "image"] + CORNERS):
-                c = np.stack([b.column(k).to_numpy(zero_copy_only=False) for k in CORNERS], axis=1).astype(np.float64)
-                for i, (n, g, data) in enumerate(zip(b.column("filename").to_pylist(), b.column("is_negative").to_pylist(),
-                                                     b.column("image").field("bytes").to_pylist())):
-                    folder_of[n], sha[n], neg[n], xy[n] = folder, hashlib.sha1(data).hexdigest(), bool(g), c[i]
-                    fp.append(f"{folder}\t{n}\t{sha[n]}\t{int(g)}\t{' '.join(f'{v:.6f}' for v in c[i])}\n")
-    fingerprint = hashlib.sha256("".join(sorted(fp, key=lambda line: line.split("\t")[1])).encode()).hexdigest()
-    summary = json.loads((args.splits / "summary.json").read_text())
-    if fingerprint != summary["dataset_fingerprint_sha256"]:
-        problem(f"dataset fingerprint {fingerprint[:12]} is not that of the lists ({summary['dataset_fingerprint_sha256'][:12]})")
+
+    def read(root, folders, label):
+        """Every row of the folders, one batch at a time; the fingerprint of the rows (folder as named in root)."""
+        fp = []
+        for folder in folders:
+            for shard in sorted((root / folder).glob("*.parquet")):
+                for b in pq.ParquetFile(shard).iter_batches(batch_size=250, columns=["filename", "is_negative", "image"] + CORNERS):
+                    c = np.stack([b.column(k).to_numpy(zero_copy_only=False) for k in CORNERS], axis=1).astype(np.float64)
+                    for i, (n, g, data) in enumerate(zip(b.column("filename").to_pylist(), b.column("is_negative").to_pylist(),
+                                                         b.column("image").field("bytes").to_pylist())):
+                        if n in folder_of:
+                            problem(f"{n} is a row of {folder_of[n]} and of {label}{folder}")
+                        folder_of[n], sha[n], neg[n], xy[n] = label + folder, hashlib.sha1(data).hexdigest(), bool(g), c[i]
+                        fp.append(f"{folder}\t{n}\t{sha[n]}\t{int(g)}\t{' '.join(f'{v:.6f}' for v in c[i])}\n")
+        return hashlib.sha256("".join(sorted(fp, key=lambda line: line.split("\t")[1])).encode()).hexdigest()
+
+    fingerprint = read(args.dataset, ("train", "val", "val_synth", "test"), "")
+    absent = [f for f in EXTRA if not (args.extra / f / "provenance.jsonl").is_file()]
+    if absent:
+        print(f"{args.extra} has no {', '.join(absent)} (with its provenance.jsonl)\n\nFAILED")
+        sys.exit(1)
+    extra_fingerprint = read(args.extra, tuple(EXTRA), "extra/")
+    for what, got, key in (("dataset", fingerprint, "dataset_fingerprint_sha256"), (str(args.extra), extra_fingerprint, "extra_fingerprint_sha256")):
+        if got != summary[key]:
+            problem(f"{what}: fingerprint {got[:12]} is not that of the lists ({summary[key][:12]})")
 
     unknown = [n for n in where if n not in folder_of]
     if unknown:
-        problem("names in no folder of the dataset", unknown)
-    for k in ("train", "val", "control"):
-        bad = [n for n in lists[k] if folder_of.get(n) not in ("train", "val", "val_synth")]
+        problem("names in no folder of the dataset or of the extra folder", unknown)
+    for k, allowed in FOLDERS.items():
+        bad = [f"{n} ({folder_of[n]})" for n in lists[k] if n in folder_of and folder_of[n] not in allowed]
         if bad:
-            problem(f"{k}: names outside train/val/val_synth", bad)
+            problem(f"{k}: names outside {'/'.join(allowed)}", bad)
     test = {n for n, f in folder_of.items() if f == "test"}
     if set(lists["test_clean"]) | set(lists["test_seen"]) != test:
         problem("test_clean + test_seen is not the test", test ^ (set(lists["test_clean"]) | set(lists["test_seen"])))
@@ -151,28 +184,64 @@ def main():
     if bad:
         problem("halo of the control in train or val", bad)
 
-    # ---------------------------------------------------------------- synthetics
-    prov = [json.loads(line) for line in open(args.dataset / "provenance.jsonl")]
-    for r in prov:
-        if "scene_photo" not in r or r["filename"] not in where:
-            continue
-        n, k = r["filename"], where[r["filename"]][0]
-        home = "train" if folder_of[n] == "train" else "val"
-        sources = [s for s in (r["scene_photo"], r.get("document_photo")) if s]
-        if k != home:
-            problem(f"synthetic of {folder_of[n]} in {k}", [n])
-        for s in sources:
-            elsewhere = listed_in[group[s]] - {k}
-            if elsewhere or not listed_in[group[s]]:
-                problem(f"synthetic in {k}, its source {s} in a group listed in {sorted(listed_in[group[s]]) or 'no list'}", [n])
-            if s in control_halo:
-                problem(f"synthetic in {k} made from {s}, in the halo of the control", [n])
+    # ---------------------------------------------------------------- synthetics of the old generator, excluded images
+    old_synthetic = {r["filename"] for r in map(json.loads, open(args.dataset / "provenance.jsonl")) if "scene_photo" in r}
+    old = collections.defaultdict(list)
+    for n in old_synthetic & set(where):
+        for k in where[n]:
+            old[k].append(n)
+    for k, names in old.items():
+        problem(f"synthetic images of the old generator (train and val_synth of the dataset) in {k}.txt", names)
+    with open(args.splits / "excluded.tsv") as f:
+        next(f)
+        excluded = [line.split("\t")[0] for line in f if line.strip()]
+    back = [f"{n} {where[n]}" for n in excluded if n in where]
+    if back:
+        problem("images of excluded.tsv in a list", back)
+    if sorted(excluded) != sorted(summary.get("excluded", {})):
+        problem("excluded.tsv is not the list of summary.json")
+
+    # ---------------------------------------------------------------- synthetics of <extra_dir>
+    extra_rows = {n for n, f in folder_of.items() if f.startswith("extra/")}
+    for folder, (listed, home) in EXTRA.items():
+        rows = {n for n, f in folder_of.items() if f == f"extra/{folder}"}
+        xprov = {r["filename"]: r for r in map(json.loads, open(args.extra / folder / "provenance.jsonl"))}
+        written = (args.extra / folder / "names.txt").read_text().split()
+        if set(xprov) != rows or sorted(written) != sorted(rows):
+            problem(f"{folder}: the rows, provenance.jsonl and names.txt of {args.extra} name different images",
+                    rows ^ set(xprov) | rows ^ set(written))
+        missing = rows - set(lists[listed])
+        if missing:
+            problem(f"new {folder} images missing from {listed}.txt", missing)
+        for k in LISTS:
+            elsewhere = rows & set(lists[k]) if k != listed else set()
+            if elsewhere:
+                problem(f"new {folder} images in {k}.txt", elsewhere)
+        home_real = set(lists[home]) - extra_rows - old_synthetic
+        no_source = [n for n in sorted(rows & set(xprov)) if not any(k.endswith("_photo") and v for k, v in xprov[n].items())]
+        if no_source:
+            problem(f"new {folder} images with no *_photo source in provenance.jsonl", no_source)
+        outside = [f"{n} <- {v}" for n in sorted(rows & set(xprov)) for k, v in sorted(xprov[n].items())
+                   if k.endswith("_photo") and v and v not in home_real]
+        if outside:
+            problem(f"new {folder} images with a source outside the real images of {home}.txt", outside)
+
+    # ---------------------------------------------------------------- corner order
+    def order_ok(n):
+        q = xy[n].reshape(4, 2)
+        area2 = sum(q[i, 0] * q[(i + 1) % 4, 1] - q[(i + 1) % 4, 0] * q[i, 1] for i in range(4))
+        return int(np.argmin(q.sum(1))) == 0 and area2 > 0
+    for k in LISTS:
+        names = [n for n in lists[k] if n in folder_of and not neg[n] and (k == "train" or n in extra_rows)]
+        bad = [n for n in names if not order_ok(n)]
+        if bad:
+            problem(f"{k}.txt: documents whose corners are not clockwise from argmin(x + y)", bad)
 
     # ---------------------------------------------------------------- the same lists from a second and third run
     if args.twice:
         for run, seed in (("a", "1"), ("b", "2")):
             out = args.twice / f"run_{run}"
-            subprocess.run([sys.executable, str(HERE / "make_v2_1.py"), str(args.dataset), "--out", str(out)],
+            subprocess.run([sys.executable, str(HERE / "make_v2_1.py"), str(args.dataset), str(args.extra), "--out", str(out)],
                            check=True, stdout=subprocess.DEVNULL, env={**os.environ, "PYTHONHASHSEED": seed})
             for k in LISTS:
                 if k != "control" and (out / f"{k}.txt").read_bytes() != raw[k].encode():

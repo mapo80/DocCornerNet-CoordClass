@@ -1,0 +1,2 @@
+filename	reason
+idcard_g2wbl_005713.jpg	corner order of the label is wrong (first corner is not argmin(x+y), shifted by 3); the only real train label that breaks the convention; provenance suspect_source

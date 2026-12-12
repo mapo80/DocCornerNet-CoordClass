@@ -6,6 +6,12 @@
   "val_synth": 1000,
   "test": 6652
  },
+ "extra_fingerprint_sha256": "60833aed0f4c02dc8066b9f1ab48df399657db874066f3469bbb15f30621431f",
+ "extra_rows": {
+  "train_synth": 230,
+  "val_synth": 10,
+  "control_synth": 7
+ },
  "options": {
   "seed": 20261211,
   "val_docs": 2500,
@@ -18,16 +24,20 @@
  },
  "lists": {
   "train": {
-   "names": 33583,
-   "md5": "01ae9ba6a86368487f98aeed05f40e11"
+   "names": 27162,
+   "md5": "531647bafe95379d1c8ea96f17906f25"
   },
   "val": {
-   "names": 2819,
-   "md5": "d021655d6130cf6f978242d54b918ffe"
+   "names": 2767,
+   "md5": "81c41647fb7e218942381455f394ddc0"
   },
   "control": {
    "names": 2300,
    "md5": "7c9622339bea0ad1c423cb662b74a27e"
+  },
+  "control_synth": {
+   "names": 7,
+   "md5": "c2739e66959bc861649693fd2c41749c"
   },
   "test_clean": {
    "names": 4686,
@@ -44,11 +54,20 @@
   "copies with different labels": 2324,
   "halo of val": 0,
   "group touching the test and not the current train": 117,
-  "same bytes as a test image": 431
+  "same bytes as a test image": 431,
+  "excluded.tsv": 1
  },
- "synthetics_left_out": {
-  "train": 1350,
-  "val_synth": 938
+ "old_generator_synthetics_left_out": {
+  "train": 8000,
+  "val_synth": 1000
+ },
+ "excluded": {
+  "idcard_g2wbl_005713.jpg": "corner order of the label is wrong (first corner is not argmin(x+y), shifted by 3); the only real train label that breaks the convention; provenance suspect_source"
+ },
+ "extra_synthetics_listed": {
+  "train_synth": 230,
+  "val_synth": 10,
+  "control_synth": 7
  },
  "label_conflicts": {
   "sha1": 632,
@@ -58,8 +77,8 @@
  },
  "copies_dropped": {
   "val": 383,
-  "train": 4064,
-  "elsewhere": 68
+  "train": 4063,
+  "elsewhere": 69
  },
  "old_val_real_into_train": 5757,
  "with_halo_in_train": {
@@ -155,39 +174,39 @@
    "real_near_border": 0
   },
   "train": {
-   "rows": 33583,
-   "real": 26933,
-   "real_documents": 22685,
+   "rows": 27162,
+   "real": 26932,
+   "real_documents": 22684,
    "real_empty": 4248,
-   "synthetic": 6650,
-   "synthetic_documents": 5540,
-   "synthetic_empty": 1110,
+   "synthetic": 230,
+   "synthetic_documents": 192,
+   "synthetic_empty": 38,
    "real_area": {
     "<5%": 5,
     "5-10%": 347,
-    "10-20%": 2551,
+    "10-20%": 2550,
     "20-40%": 11289,
     "40-60%": 5466,
     ">60%": 3027
    },
    "synthetic_area": {
-    "<5%": 2224,
-    "5-10%": 1666,
-    "10-20%": 1633,
-    "20-40%": 17,
+    "<5%": 0,
+    "5-10%": 6,
+    "10-20%": 186,
+    "20-40%": 0,
     "40-60%": 0,
     ">60%": 0
    },
    "real_near_border": 567
   },
   "val": {
-   "rows": 2819,
+   "rows": 2767,
    "real": 2757,
    "real_documents": 2407,
    "real_empty": 350,
-   "synthetic": 62,
-   "synthetic_documents": 45,
-   "synthetic_empty": 17,
+   "synthetic": 10,
+   "synthetic_documents": 8,
+   "synthetic_empty": 2,
    "real_area": {
     "<5%": 6,
     "5-10%": 44,
@@ -197,9 +216,9 @@
     ">60%": 452
    },
    "synthetic_area": {
-    "<5%": 23,
-    "5-10%": 11,
-    "10-20%": 11,
+    "<5%": 0,
+    "5-10%": 0,
+    "10-20%": 8,
     "20-40%": 0,
     "40-60%": 0,
     ">60%": 0
@@ -231,6 +250,32 @@
     ">60%": 0
    },
    "real_near_border": 243
+  },
+  "control_synth": {
+   "rows": 7,
+   "real": 0,
+   "real_documents": 0,
+   "real_empty": 0,
+   "synthetic": 7,
+   "synthetic_documents": 3,
+   "synthetic_empty": 4,
+   "real_area": {
+    "<5%": 0,
+    "5-10%": 0,
+    "10-20%": 0,
+    "20-40%": 0,
+    "40-60%": 0,
+    ">60%": 0
+   },
+   "synthetic_area": {
+    "<5%": 0,
+    "5-10%": 0,
+    "10-20%": 3,
+    "20-40%": 0,
+    "40-60%": 0,
+    ">60%": 0
+   },
+   "real_near_border": 0
   },
   "test": {
    "rows": 6652,

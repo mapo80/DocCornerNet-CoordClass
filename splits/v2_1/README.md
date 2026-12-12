@@ -1,18 +1,23 @@
 # Split v2.1 of DocCornerDataset_v2_compact
 
 Lists of file names over the parquet folders of the dataset as they are: the dataset is not rewritten.
-`train_fast.py --train_list train.txt --val_list val.txt` trains and validates on exactly these rows, taken
-from the union of the folders `train`, `val` (`validation`) and `val_synth`; `train_recipe.sh` uses these
-lists unless `SPLITS=original` (the folders `train` and `val`, as the production run `v2_recipe_224_r2` was
-trained). The test folder is not touched: `test_clean.txt` and `test_seen.txt` only split it for reporting.
+`train_fast.py --train_list train.txt --val_list val.txt --extra_data <extra>` trains and validates on exactly
+these rows, taken from the union of the folders `train`, `val` (`validation`) and `val_synth` of the dataset
+and of the subfolders of `<extra>`, `DocCornerDataset_v2_1_extra`: the synthetic images made for this split
+(below), kept apart from the dataset. `train_recipe.sh` uses these lists unless `SPLITS=original` (the folders
+`train` and `val`, as the production run `v2_recipe_224_r2` was trained), and passes `EXTRA_DATA` (default:
+`DocCornerDataset_v2_1_extra` next to the dataset folder). The test folder is not touched: `test_clean.txt`
+and `test_seen.txt` only split it for reporting.
 
 | file | names | what |
 |---|---:|---|
-| `train.txt` | 33,583 | training |
-| `val.txt` | 2,819 | validation: the choice of the best epoch, of the learning-rate steps, of early stopping |
+| `train.txt` | 27,162 | training: 22,684 real documents, 4,248 real empty scenes and the 230 synthetic images of `<extra>/train_synth` (192 documents, 38 empty scenes) |
+| `val.txt` | 2,767 | validation: the choice of the best epoch, of the learning-rate steps, of early stopping (2,757 real images, 10 synthetic of `<extra>/val_synth`: 8 documents, 2 empty scenes) |
 | `control.txt` | 2,300 | the control set approved on 2026-12-11: never used for any choice, nor its relatives |
+| `control_synth.txt` | 7 | the synthetic images of `<extra>/control_synth` (3 documents, 4 empty scenes), made only from `control.txt`: the synthetic part of the control, in no training list |
 | `test_clean.txt` | 4,686 | test images with no relative (group) in `train.txt` |
 | `test_seen.txt` | 1,966 | test images with a relative in `train.txt` (already in the old train: not fixable without rewriting the test) |
+| `excluded.tsv` | | real images left out of every list, each with its reason (read by `make_v2_1.py`) |
 | `summary.json` | | options, MD5 of every list, what was left out and why, fingerprint of the dataset |
 | `composition.md` | | the composition tables below, as written by `make_v2_1.py` |
 | `label_conflicts.tsv` | | the byte-identical copies whose labels disagree (all left out) |
@@ -24,9 +29,14 @@ Fingerprint (SHA-256 of folder, name, SHA-1 of the image bytes, negative flag an
 row, in name order): `71babc15d0089dcf7666648c7ecf398e23aceaf94e050afb62bd0502d8d69fc8`
 (`summary.json`, `dataset_fingerprint_sha256`).
 
-`train_fast.py` refuses a name that is not a row of the dataset, but does not compare labels or bytes: on a
-new copy of the dataset (a GPU machine, a new version) run `check_v2_1.py` first. It fails if the fingerprint
-differs. About 20 s and 1.3 GB.
+`DocCornerDataset_v2_1_extra` (`<extra>`), rows `train_synth` 230, `val_synth` 10, `control_synth` 7, each folder
+with its `provenance.jsonl` (sources of every image: the fields `*_photo`, i.e. `scene_photo` and
+`document_photo`) and `names.txt`. Fingerprint, computed in the same way:
+`60833aed0f4c02dc8066b9f1ab48df399657db874066f3469bbb15f30621431f` (`extra_fingerprint_sha256`).
+
+`train_fast.py` refuses a name that is not a row of the dataset or of `<extra>`, but does not compare labels or
+bytes: on a new copy of the dataset (a GPU machine, a new version) run `check_v2_1.py` first. It fails if a
+fingerprint differs. About 10 to 20 s and 1.4 GB.
 
 ## Method
 
@@ -53,7 +63,9 @@ differs. About 20 s and 1.3 GB.
   20261211:
   1. small documents: per area band (< 5%, 5-10%) up to half of those available;
   2. documents with a corner within 1% of the border: up to half of those available (580);
-  3. the sources of `val_synth` images, whole, when no synthetic image of the train was made from them;
+  3. the sources of the dataset's `val_synth` images, whole, when no synthetic image of the train was made
+     from them. Those images are no longer listed (below), but this pass chose part of the real validation,
+     from which the synthetic images of `<extra>/val_synth` were made: it stays, or the two would not match;
   4. the rest, up to 2,500 documents: the pass ran out of groups that fit the quotas at 2,407;
   5. 350 empty scenes.
 
@@ -63,22 +75,34 @@ differs. About 20 s and 1.3 GB.
   `val` are now in train, 4,689 of them in groups that already had images in the old train, 1,068 in groups
   of the old `val` alone that were not taken for validation and do not touch the test. Not: control, validation, the halo of the
   control, groups of the old `val` that touch the test and were not taken for validation (117 images: in train
-  they would make test images seen), images with the same bytes as a test image (431), and the synthetic
-  images whose sources are not all in train.
-- **Synthetic images** go in the list of all their sources' groups (train for `train`, validation for
-  `val_synth`) when those are all listed and none is in the halo of the control; otherwise they are left out
-  (1,350 of `train`, 938 of `val_synth`).
+  they would make test images seen), images with the same bytes as a test image (431), and the images of
+  `excluded.tsv`: `idcard_g2wbl_005713.jpg`, the only real train label whose corners are not in the order of
+  the convention (taken out after the choice of validation, which it does not change).
+- **Synthetic images of the dataset** (old generator): in no list, neither those of `train` (8,000; 6,650 of
+  them were in the first version of this train) nor those of `val_synth` (1,000). The old generator got the
+  corner order wrong in about a fifth of its documents (1,019 of the 5,540 of the first train, 177 of
+  `val_synth`: they do not start at the corner with the smallest x + y and go clockwise). They still weigh in
+  the choice of validation (cost of a group, pass 3) exactly as before, so the real lists do not change.
+- **Synthetic images of `<extra>`**, made with the corrected generator, which pastes the document at its physical
+  size on the plane of the reference document of the scene photo, on a free area. For this reason there are few of
+  them (230 in train, 10 in validation, 7 in the control) and almost all of them cover 10 to 20% of the frame
+  (none below 5%; table below). They are made only from real images of these lists:
+  `train_synth` only from `train.txt`, all in `train.txt`; `val_synth` only from `val.txt`, all in `val.txt`;
+  `control_synth` only from `control.txt`, all in `control_synth.txt` (it may be short or empty: `make_v2_1.py`
+  says so). None of them is in any other list, and every document of `train.txt` and every synthetic document
+  of a list has its corners clockwise from argmin(x + y) (`check_v2_1.py`).
 
 Choices and their measured cost:
 
-- **No halo around validation** (`--val_halo`, not used): it would take 4,599 real and about 1,770 synthetic
-  images out of train (28,024 rows instead of about 33.9k, -17%). Instead groups without look-alikes are taken
+- **No halo around validation** (`--val_halo`, not used): it would take 4,599 real images (17% of the 26,932
+  real images of train) out of train, with the synthetic images made from them. Instead groups without look-alikes are taken
   first; 905 of the 2,757 real validation images still have a look-alike in train (old validation: 4,284 of
   8,645 had one in the old train, and 6,255 had a relative of their own group there).
 - **Half of the documents at the border** to validation: validation 24.1% at the border, like the test
   (22.6%); the train goes from 4.4% to 2.5%. With a third: validation 15.6%, train 3.4%.
-- **`val_synth` sources only at no cost** of training synthetics: taking them without that bound gave +104
-  `val_synth` images for -404 training synthetics.
+- **`val_synth` sources only at no cost** of training synthetics: measured on the first version of the synthetic
+  train (old generator), taking them without that bound gave +104 `val_synth` images for -404 training
+  synthetics.
 
 ## Composition
 
@@ -87,41 +111,41 @@ Choices and their measured cost:
 The old lists are those the production recipe used (`--train_split train --val_split validation`: the folder
 `val`, not `val_synth`). The control set was part of the old train.
 
-| | train (old) | train v2.1 | val (old) | val v2.1 | control |
-|---|---:|---:|---:|---:|---:|
-| rows | 40,968 | 33,583 | 8,645 | 2,819 | 2,300 |
-| real documents | 29,089 | 22,685 | 7,625 | 2,407 | 2,000 |
-| real empty scenes | 3,879 | 4,248 | 1,020 | 350 | 300 |
-| synthetic documents | 6,777 | 5,540 | 0 | 45 | 0 |
-| synthetic empty scenes | 1,223 | 1,110 | 0 | 17 | 0 |
-| real documents < 5% of the frame | 29 | 5 | 2 | 6 | 14 |
-| 5-10% | 340 | 347 | 84 | 44 | 20 |
-| 10-20% | 2,766 | 2,551 | 686 | 150 | 169 |
-| 20-40% | 13,310 | 11,289 | 3,509 | 1,242 | 774 |
-| 40-60% | 8,465 | 5,466 | 2,279 | 513 | 592 |
-| > 60% | 4,179 | 3,027 | 1,065 | 452 | 431 |
-| real documents with a corner within 1% of the border | 1,290 (4.4%) | 567 (2.5%) | 346 (4.5%) | 581 (24.1%) | 243 (12.2%) |
-| synthetic documents < 10% | 4,739 | 3,890 | 0 | 34 | 0 |
-| cache at 224 px (images) | 6.17 GB | 5.06 GB | 1.30 GB | 0.42 GB | (0.35 GB) |
+| | train (old) | train v2.1 | val (old) | val v2.1 | control | control_synth |
+|---|---:|---:|---:|---:|---:|---:|
+| rows | 40,968 | 27,162 | 8,645 | 2,767 | 2,300 | 7 |
+| real documents | 29,089 | 22,684 | 7,625 | 2,407 | 2,000 | 0 |
+| real empty scenes | 3,879 | 4,248 | 1,020 | 350 | 300 | 0 |
+| synthetic documents | 6,777 | 192 | 0 | 8 | 0 | 3 |
+| synthetic empty scenes | 1,223 | 38 | 0 | 2 | 0 | 4 |
+| real documents < 5% of the frame | 29 | 5 | 2 | 6 | 14 | |
+| 5-10% | 340 | 347 | 84 | 44 | 20 | |
+| 10-20% | 2,766 | 2,550 | 686 | 150 | 169 | |
+| 20-40% | 13,310 | 11,289 | 3,509 | 1,242 | 774 | |
+| 40-60% | 8,465 | 5,466 | 2,279 | 513 | 592 | |
+| > 60% | 4,179 | 3,027 | 1,065 | 452 | 431 | |
+| real documents with a corner within 1% of the border | 1,290 (4.4%) | 567 (2.5%) | 346 (4.5%) | 581 (24.1%) | 243 (12.2%) | |
+| synthetic documents < 10% | 4,739 | 6 | 0 | 0 | 0 | 0 |
+| cache at 224 px (images) | 6.17 GB | 4.09 GB | 1.30 GB | 0.42 GB | (0.35 GB) | (0.00 GB) |
 
 **Memory of the 224 px cache**: 224 x 224 x 3 bytes = 150,528 bytes per image (corners and presence add
 36 bytes). Train + validation, the two arrays a training holds: 7.47 GB today (40,968 + 8,645 images),
-5.48 GB with v2.1 (33,583 + 2,819): -1.99 GB, -27%. The train alone: -1.11 GB (-18%).
+4.51 GB with v2.1 (27,162 + 2,767): -2.96 GB, -40%. The train alone: -2.08 GB (-34%).
 
 Where every row of the old `train`, `val` and `val_synth` went (each image counted once, in this order of
 the checks; `work/gradino0/split/contabilita.py`):
 
 | from | to | images |
 |---|---|---:|
-| train, real | train | 21,176 |
+| train, real | train | 21,175 |
 | | val | 1,438 |
 | | control | 2,300 |
 | | out: halo of the control | 1,914 |
 | | out: copies with different labels | 2,068 |
 | | out: same bytes as a test image | 42 |
 | | out: copy (another copy is listed) | 4,030 |
-| train, synthetic | train | 6,650 |
-| | out: sources not all in train | 1,350 |
+| | out: `excluded.tsv` | 1 |
+| train, synthetic | out: made by the old generator | 8,000 |
 | val, real | train | 5,757 |
 | | val | 1,319 |
 | | out: halo of the control | 525 |
@@ -129,8 +153,10 @@ the checks; `work/gradino0/split/contabilita.py`):
 | | out: group touching the test, not taken for val | 50 |
 | | out: same bytes as a test image | 389 |
 | | out: copy (another copy is listed) | 417 |
-| val_synth | val | 62 |
-| | out: sources not all in val | 938 |
+| val_synth | out: made by the old generator | 1,000 |
+| `<extra>`/train_synth | train | 230 |
+| `<extra>`/val_synth | val | 10 |
+| `<extra>`/control_synth | control_synth | 7 |
 
 ### Validation against the test
 
@@ -144,11 +170,12 @@ The best epoch is chosen on `val.txt`. Its real documents by area band and at th
 | test_clean (3,900) | 4.4% (170) | 7.2% (282) | 18.4% (718) | 33.3% (1,300) | 18.9% (739) | 17.7% (691) | 31.3% (1,220) |
 
 Documents at the border are now as frequent as in the test. Small documents are not: below 10% of the frame
-2.1% of the real validation documents (50; 84 counting the 34 synthetic ones under 10%) against 8.4% of the
+2.1% of the real validation documents (50) against 8.4% of the
 test and 11.6% of `test_clean`. The dataset has few of them outside the test (about 417 real ones in train and
-val, 300 of them in groups of more than 30 images): the validation error is an average over mostly medium and
-large documents, and the test should be read per area band. Validation has only 62 synthetic images (45
-documents, all below 20% of the frame, and 17 empty scenes).
+val, 300 of them in groups of more than 30 images): the real validation error is an average over mostly medium
+and large documents, and the test should be read per area band. The synthetic images of validation (10: 8 documents, all
+at 10-20% of the frame, and 2 empty scenes) and of the control (7) are too few to weigh statistically: they are
+not a measure of small documents.
 
 ### Synthetic documents by area
 
@@ -156,8 +183,9 @@ documents, all below 20% of the frame, and 17 empty scenes).
 |---|---:|---:|---:|---:|---:|---:|
 | train (old) | 2714 | 2025 | 2013 | 25 | 0 | 0 |
 | val_synth (old) | 390 | 256 | 225 | 4 | 0 | 0 |
-| train | 2224 | 1666 | 1633 | 17 | 0 | 0 |
-| val | 23 | 11 | 11 | 0 | 0 | 0 |
+| train | 0 | 6 | 186 | 0 | 0 | 0 |
+| val | 0 | 0 | 8 | 0 | 0 | 0 |
+| control_synth | 0 | 0 | 3 | 0 | 0 | 0 |
 
 ### Real images per source
 
@@ -191,7 +219,7 @@ Real images (documents and empty scenes) and share of the list:
 | id_card_skew | 51 (0.2%) | 61 (0.2%) | 21 (0.2%) | 7 (0.3%) | 1 (0.0%) | 57 (1.2%) | 8 (0.4%) |
 | id_detections | 4129 (12.5%) | 3440 (12.8%) | 1069 (12.4%) | 375 (13.6%) | 269 (11.7%) | 222 (4.7%) | 290 (14.8%) |
 | idcard_final_polygon | 91 (0.3%) | 57 (0.2%) | 15 (0.2%) | 14 (0.5%) | 11 (0.5%) | 293 (6.3%) | 16 (0.8%) |
-| idcard_g2wbl | 136 (0.4%) | 169 (0.6%) | 48 (0.6%) | 11 (0.4%) | 0 (0.0%) | 253 (5.4%) | 6 (0.3%) |
+| idcard_g2wbl | 136 (0.4%) | 168 (0.6%) | 48 (0.6%) | 11 (0.4%) | 0 (0.0%) | 253 (5.4%) | 6 (0.3%) |
 | idcard_hghx0 | 30 (0.1%) | 33 (0.1%) | 6 (0.1%) | 1 (0.0%) | 0 (0.0%) | 75 (1.6%) | 0 (0.0%) |
 | idcard_jj | 156 (0.5%) | 68 (0.3%) | 33 (0.4%) | 8 (0.3%) | 15 (0.7%) | 304 (6.5%) | 4 (0.2%) |
 | is_unochapeco_paper | 204 (0.6%) | 41 (0.2%) | 51 (0.6%) | 2 (0.1%) | 3 (0.1%) | 14 (0.3%) | 23 (1.2%) |
@@ -219,7 +247,7 @@ Real images (documents and empty scenes) and share of the list:
 | segrec | 75 (0.2%) | 76 (0.3%) | 23 (0.3%) | 8 (0.3%) | 13 (0.6%) | 155 (3.3%) | 0 (0.0%) |
 | smartdoc | 637 (1.9%) | 728 (2.7%) | 179 (2.1%) | 56 (2.0%) | 6 (0.3%) | 11 (0.2%) | 64 (3.3%) |
 | test1_2kpgu | 639 (1.9%) | 150 (0.6%) | 166 (1.9%) | 18 (0.7%) | 33 (1.4%) | 20 (0.4%) | 52 (2.6%) |
-| **total** | **32968** | **26933** | **8645** | **2757** | **2300** | **4686** | **1966** |
+| **total** | **32968** | **26932** | **8645** | **2757** | **2300** | **4686** | **1966** |
 
 Sources that are forks of others lose most of their rows in train: their images have the same bytes as
 images of another source, whose copy is the one listed, or the copies' labels disagree and none is listed.
@@ -235,33 +263,42 @@ Of the old train, for example: `card_corner` 512 copies listed as `card_4_class`
   the thresholds stay apart: 905 validation images have a look-alike in train, and some of them are the same
   document or session.
 - No halo around validation (see the choices above): the validation error may be slightly optimistic.
-- Validation is small in small documents and in synthetic images (above); it has 2,407 real documents, not the
-  2,500 aimed at.
+- Validation is small in real small documents (above); it has 2,407 real documents, not the 2,500 aimed at.
+  Its 10 synthetic images are too few to make up for it.
 - `test_seen.txt` (1,966 images) has relatives in train: the old train already had them. Its error is not a
   measure on unseen documents; `test_clean.txt` is.
 - Copies with disagreeing labels are all left out: which label is right was not looked at.
-- The lists hold only for the dataset of the fingerprint above (`check_v2_1.py`).
+- The lists hold only for the dataset and the `<extra>` folder of the fingerprints above (`check_v2_1.py`).
 
 ## Regenerate and check
 
-From the repository folder, with the dataset at `$DS`:
+From the repository folder, with the dataset at `$DS` and the synthetic images of the split at `$EXTRA`
+(`DocCornerDataset_v2_1_extra`: `train_synth`, `val_synth`, `control_synth`, made by the corrected generator from
+`train.txt`, `val.txt` and `control.txt`):
 
 ```bash
 python splits/hash_images.py "$DS" hashes.npz     # perceptual hashes of the real images, ~8 min, 1.4 GB (not versioned)
 python splits/relations.py "$DS" hashes.npz       # splits/relations/groups.tsv and halo.tsv.gz
-python splits/make_v2_1.py "$DS"                  # splits/v2_1/: lists, summary.json, composition.md (control.txt is read)
-python splits/check_v2_1.py "$DS"                 # every check; exit 1 and the offending names if one fails
-python splits/check_v2_1.py "$DS" --twice <scratch_folder>   # also: two runs of make_v2_1.py write the same bytes
+python splits/make_v2_1.py "$DS" "$EXTRA"         # splits/v2_1/: lists, summary.json, composition.md (control.txt, excluded.tsv are read)
+python splits/check_v2_1.py "$DS" "$EXTRA"        # every check; exit 1 and the offending names if one fails
+python splits/check_v2_1.py "$DS" "$EXTRA" --twice <scratch_folder>   # also: two runs of make_v2_1.py write the same bytes
+python splits/test_check_v2_1.py "$DS" "$EXTRA" --scratch <scratch_folder>   # check_v2_1.py names every defect it must catch (~30 s)
 ```
 
-`check_v2_1.py` checks, apart from `make_v2_1.py`: every name is a row of the right folders; no name twice or in
-two lists; `control.txt` is the approved list (MD5 `7c9622339bea0ad1c423cb662b74a27e`); no group in two of
-train, validation, control; no bytes twice; no copy with disagreeing labels; nothing of the control's groups or
-halo in train or validation; every synthetic image with all its sources; the dataset fingerprint.
+`check_v2_1.py` checks, apart from `make_v2_1.py`: every name is a row of the right folders; every list has the
+names and MD5 of `summary.json`; no name twice or in two lists; `control.txt` is the approved list (MD5
+`7c9622339bea0ad1c423cb662b74a27e`); no group in two of train, validation, control; no bytes twice; no copy with
+disagreeing labels; nothing of the control's groups or halo in train or validation; no synthetic image of the
+old generator in any list; no image of `excluded.tsv` in any list; every image of `$EXTRA/train_synth` in
+`train.txt` alone and with all its sources (`*_photo` fields of `provenance.jsonl`) among the real images of
+`train.txt`, the same for `$EXTRA/val_synth` and `val.txt`, and for `$EXTRA/control_synth` in
+`control_synth.txt` with its sources in `control.txt`; the corner order of every document of `train.txt` and of
+every synthetic document of a list; the fingerprints of the dataset and of `$EXTRA`.
 
 Training:
 
 ```bash
 CACHE_DIR=<cache> bash train_recipe.sh "$DS" <runs> <name> 224                    # lists of splits/v2_1
+EXTRA_DATA="$EXTRA" CACHE_DIR=<cache> bash train_recipe.sh "$DS" <runs> <name> 224   # $EXTRA elsewhere than next to $DS
 SPLITS=original CACHE_DIR=<cache> bash train_recipe.sh "$DS" <runs> <name> 224    # folders train/val, as r2
 ```
