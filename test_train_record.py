@@ -1,7 +1,8 @@
 """
 What a run of train_fast.py must leave behind to be traced and repeated, written before the code that does it
 (red, then green): the seed decides the weights, config.json records the run, lists of file names decide the
-training and validation rows (picked from the folders train, val or validation, and val_synth).
+training and validation rows (picked from the folders train, val or validation, and val_synth, and from the
+subfolders of --extra_data).
 
 Each test runs train_fast.py, in this process and on CPU, on a dataset of a few dozen generated images built in
 a temporary folder. About three minutes.
@@ -19,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 from pathlib import Path
 
@@ -46,27 +48,32 @@ RECIPE = ["--backbone", "mobilenetv2", "--alpha", "0.35", "--backbone_weights", 
           "--num_workers", "1", "--log_every", "1", "--val_split", "val"]
 
 
-def build_dataset():
-    """Parquet splits as the real dataset has them: noise images with a light quadrilateral, some without one."""
-    rng = np.random.default_rng(0)
+def write_split(folder, prefix, n, seed):
+    """One parquet shard as the real dataset has them: noise images with a light quadrilateral, some without one."""
+    rng = np.random.default_rng(seed)
     corners = [f"corner_{c}_{a}" for c in ("tl", "tr", "br", "bl") for a in ("x", "y")]
-    for split, n in SPLITS.items():
-        rows = {"image": [], "filename": [], "is_negative": [], **{c: [] for c in corners}}
-        for i in range(n):
-            image = Image.fromarray(rng.integers(0, 120, (48, 64, 3), dtype=np.uint8))
-            negative = i % 6 == 5
-            quad = (rng.uniform(0.1, 0.4, 8) + np.array([0, 0, .5, 0, .5, .5, 0, .5])).astype(np.float32)
-            if not negative:
-                ImageDraw.Draw(image).polygon([(quad[k] * 64, quad[k + 1] * 48) for k in range(0, 8, 2)], fill=(230, 230, 220))
-            buffer = io.BytesIO()
-            image.save(buffer, "JPEG", quality=90)
-            rows["image"].append({"bytes": buffer.getvalue(), "path": None})
-            rows["filename"].append(f"{split}src_{i:06d}.jpg")
-            rows["is_negative"].append(negative)
-            for c, v in zip(corners, quad):
-                rows[c].append(0.0 if negative else float(v))
-        (DATASET / split).mkdir(parents=True, exist_ok=True)
-        pq.write_table(pa.table(rows), DATASET / split / "data-00000.parquet")
+    rows = {"image": [], "filename": [], "is_negative": [], **{c: [] for c in corners}}
+    for i in range(n):
+        image = Image.fromarray(rng.integers(0, 120, (48, 64, 3), dtype=np.uint8))
+        negative = i % 6 == 5
+        quad = (rng.uniform(0.1, 0.4, 8) + np.array([0, 0, .5, 0, .5, .5, 0, .5])).astype(np.float32)
+        if not negative:
+            ImageDraw.Draw(image).polygon([(quad[k] * 64, quad[k + 1] * 48) for k in range(0, 8, 2)], fill=(230, 230, 220))
+        buffer = io.BytesIO()
+        image.save(buffer, "JPEG", quality=90)
+        rows["image"].append({"bytes": buffer.getvalue(), "path": None})
+        rows["filename"].append(f"{prefix}_{i:06d}.jpg")
+        rows["is_negative"].append(negative)
+        for c, v in zip(corners, quad):
+            rows[c].append(0.0 if negative else float(v))
+    folder.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table(rows), folder / "data-00000.parquet")
+
+
+def build_dataset():
+    """The parquet splits of the dataset."""
+    for k, (split, n) in enumerate(SPLITS.items()):
+        write_split(DATASET / split, f"{split}src", n, seed=k)
 
 
 def train(name, *extra, epochs=1, dataset=DATASET):
@@ -92,8 +99,8 @@ def weights(path):
     return out
 
 
-def names(split, without=()):
-    table = pq.read_table(DATASET / split / "data-00000.parquet", columns=["filename"])
+def names(split, without=(), dataset=DATASET):
+    table = pq.read_table(dataset / split / "data-00000.parquet", columns=["filename"])
     return [n for n in table["filename"].to_pylist() if n not in without]
 
 
@@ -260,6 +267,76 @@ def test_6_lists_read_a_validation_folder():
     got = {role: splits[role]["rows"] for role in ("train", "val")}
     assert got == {"train": len(train_names), "val": len(val_names)}, got
     return f"train {got['train']} rows, val {got['val']} rows, the val rows from the folder validation"
+
+
+def test_7_extra_data_adds_folders():
+    """
+    --extra_data DIR: the lists also take rows from every subfolder of DIR (a folder of synthetic splits kept
+    apart from the dataset). Without it a name of those folders is refused as any unknown name; with it the rows
+    come after those of the dataset, subfolders in name order; the record names the folder and the hash of its
+    files; the cache key changes with its files. Without lists the option is refused.
+    """
+    extra = TMP / "extra"
+    write_split(extra / "val_synth", "valsynthdoc", 6, seed=10)
+    write_split(extra / "control_synth", "ctrlsynthdoc", 4, seed=11)
+    train_names = names("train")[:40] + names("control_synth", dataset=extra)
+    val_names = names("val")[:8] + names("val_synth", dataset=extra)
+    train_list, val_list = TMP / "train_extra.txt", TMP / "val_extra.txt"
+    train_list.write_text("\n".join(train_names) + "\n")
+    val_list.write_text("\n".join(val_names) + "\n")
+
+    unknown = refused("extra_missing", "--train_list", str(train_list), "--val_list", str(val_list))
+    assert "--train_list" in unknown and "ctrlsynthdoc_000000.jpg" in unknown, unknown
+    lone = refused("extra_lone", "--extra_data", str(extra))
+    assert "--extra_data" in lone and "--train_list" in lone, lone
+
+    cache = TMP / "cache_extra"
+    run = json.loads((train("extra", "--cache_dir", str(cache), "--train_list", str(train_list), "--val_list", str(val_list),
+                            "--extra_data", str(extra)) / "config.json").read_text())
+    data = run["run"]["data"]
+    order = {"train": names("train")[:40] + names("control_synth", dataset=extra),
+             "val": names("val")[:8] + names("val_synth", dataset=extra)}
+    for role in ("train", "val"):
+        got = {k: data["splits"][role][k] for k in ("rows", "names_sha256")}
+        assert got == {"rows": len(order[role]), "names_sha256": digest(order[role])}, f"{role}: {got}"
+    assert run["extra_data"] == str(extra), run["extra_data"]
+    record = data["extra_data"]
+    assert record["path"] == str(extra.resolve()) and re.fullmatch(r"[0-9a-f]{40}", record["files_sha1"]), record
+    assert record["folders"] == ["control_synth", "val_synth"], record
+    first = sorted(p.name for p in cache.iterdir())
+    assert len(first) == 2, first
+
+    time.sleep(1.1)                                     # the file dates are in seconds
+    write_split(extra / "val_synth", "valsynthdoc", 6, seed=12)      # same names, other images
+    again = json.loads((train("extra_changed", "--cache_dir", str(cache), "--train_list", str(train_list),
+                              "--val_list", str(val_list), "--extra_data", str(extra)) / "config.json").read_text())
+    folders = sorted(p.name for p in cache.iterdir())
+    assert len(folders) == 4 and set(first) < set(folders), f"cache folders before {first}, after the change {folders}"
+    assert again["run"]["data"]["extra_data"]["files_sha1"] != record["files_sha1"], "the record did not change with the files"
+    return f"{unknown} / {lone} / train {len(order['train'])} rows, val {len(order['val'])}; cache {first} -> {folders}"
+
+
+def test_8_name_in_two_folders():
+    """
+    A name that is a row of two folders (dataset and --extra_data) is refused, and named with its folders, when
+    the two rows differ; when they are the same row (bytes and labels) it is read once.
+    """
+    copy = TMP / "extra_copy"
+    (copy / "copies").mkdir(parents=True)
+    shard = pq.read_table(DATASET / "train" / "data-00000.parquet")
+    pq.write_table(shard.slice(3, 2), copy / "copies" / "data-00000.parquet")
+    other = TMP / "extra_other"
+    write_split(other / "clash", "trainsrc", 4, seed=20)            # names of train rows, other images
+    train_list, val_list = TMP / "train_two.txt", TMP / "val_two.txt"
+    train_list.write_text("\n".join(names("train")) + "\n")
+    val_list.write_text("\n".join(names("val")) + "\n")
+
+    clash = refused("two_folders_differ", "--train_list", str(train_list), "--val_list", str(val_list), "--extra_data", str(other))
+    assert "trainsrc_000000.jpg" in clash and "clash" in clash and "train" in clash, clash
+    splits = json.loads((train("two_folders_same", "--train_list", str(train_list), "--val_list", str(val_list),
+                               "--extra_data", str(copy)) / "config.json").read_text())["run"]["data"]["splits"]
+    assert splits["train"]["rows"] == SPLITS["train"] and splits["train"]["names_sha256"] == digest(names("train")), splits["train"]
+    return f"{clash} / the same rows in two folders: train {splits['train']['rows']} rows, each once"
 
 
 if __name__ == "__main__":

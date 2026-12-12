@@ -8,6 +8,8 @@
 # Leaves in <work_dir>:
 #   DocCornerNet/        the code (branch vnext2); a folder already there is kept as it is
 #   DocCornerDataset/    the dataset, from Hugging Face (public: no token)
+#   DocCornerDataset_v2_1_extra/   the synthetic images of the split lists splits/v2_1 (the folder v2_1_extra of
+#                        the dataset), next to the dataset: where train_recipe.sh looks for EXTRA_DATA
 #   env.sh               `source` it before running anything: activates the environment
 # The environment itself goes in /opt/dcn-venv, on the disk of the container: it is local (fast), and it is
 # rebuilt in a few minutes by running this script again after the machine has been stopped.
@@ -75,6 +77,15 @@ for split in train val test test_reviewed val_synth; do
     shards=$(find "$W/DocCornerDataset/$split" -name '*.parquet' 2>/dev/null | wc -l | tr -d ' ')
     printf "%-14s %s shard(s)\n" "$split" "$shards"
     [ "$shards" -gt 0 ] || { echo "the split $split was not downloaded"; exit 1; }
+done
+# The synthetic images of the split lists are a folder of the dataset repository, read apart from the dataset
+# (--extra_data): moved next to it, so that the dataset folder holds the dataset only.
+rm -rf "$W/DocCornerDataset_v2_1_extra"
+mv "$W/DocCornerDataset/v2_1_extra" "$W/DocCornerDataset_v2_1_extra"
+for split in train_synth val_synth control_synth; do
+    shards=$(find "$W/DocCornerDataset_v2_1_extra/$split" -name '*.parquet' 2>/dev/null | wc -l | tr -d ' ')
+    printf "%-14s %s shard(s)\n" "$split" "$shards"
+    [ "$shards" -gt 0 ] || { echo "the folder v2_1_extra/$split was not downloaded"; exit 1; }
 done
 
 step "TensorFlow on the GPU"

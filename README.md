@@ -1057,7 +1057,9 @@ bash /workspace/DocCornerNet/bench_speed.sh /workspace/DocCornerDataset /workspa
 
 # 3. The training (the whole recipe, --jit and the cache included, is in train_recipe.sh; MODEL=slim for the
 #    slim model, SEED=<n> for another seed, SPLITS=original for the dataset folders instead of the lists of
-#    splits/v2_1, extra train_fast.py options at the end)
+#    splits/v2_1, extra train_fast.py options at the end). The lists of splits/v2_1 also name the synthetic
+#    images of /workspace/DocCornerDataset_v2_1_extra (the folder v2_1_extra of the dataset on Hugging Face, which
+#    setup_remote.sh puts next to the dataset); EXTRA_DATA points the recipe to another copy
 CACHE_DIR=/workspace/cache bash /workspace/DocCornerNet/train_recipe.sh /workspace/DocCornerDataset /workspace/runs my_run 224
 
 # 4. Results, from the local machine
@@ -1077,7 +1079,7 @@ pyarrow 23.0.1, OpenCV 4.11.0.86). TensorFlow brings its own CUDA: the image onl
 | `run.command`, `run.cwd`, `run.started` | the command line as launched (interpreter included), folder, start time |
 | `run.code` | git commit, `git_dirty`, `git_status`; with uncommitted changes their diff is saved as `code.diff` next to config.json and its SHA-256 is `diff_sha256`. `sources_sha256` hashes the `*.py`/`*.sh` files, for copies without git |
 | `run.environment` | host, OS, Python, TensorFlow, Keras, NumPy, the CUDA and cuDNN TensorFlow was built with, GPU names |
-| `run.data` | dataset folder, a hash of its files (names, sizes, dates), the lists of file names if given (`lists.train`, `lists.val`: path, number of names, SHA-256 of the file) and, for `splits.train` and `splits.val`, where the rows come from (`split <name>` or `list <path>`), the rows, the documents and the SHA-256 of the file names in load order |
+| `run.data` | dataset folder, a hash of its files (names, sizes, dates), the lists of file names if given (`lists.train`, `lists.val`: path, number of names, SHA-256 of the file), the `--extra_data` folder if given (`extra_data`: path, subfolders read, hash of its files) and, for `splits.train` and `splits.val`, where the rows come from (`split <name>` or `list <path>`), the rows, the documents and the SHA-256 of the file names in load order |
 
 `--seed` (default 0) seeds Python, NumPy, TensorFlow and Keras before anything random is created: the
 initial weights, the shuffle of every epoch, the augmentation and mixup draws. Hard-sample mining has no
@@ -1097,16 +1099,26 @@ layout) and `val_synth` of the dataset, in place of `--train_split`/`--val_split
 kept out of every choice, the test untouched: see `splits/v2_1/README.md`), and `train_recipe.sh` uses them
 unless `SPLITS=original`.
 
+`--extra_data <folder>` adds to that union every subfolder of `<folder>` that holds parquet shards (same
+schema as the dataset), after the dataset's folders, in name order. It is how images made for one split are
+kept apart from the dataset: the lists of `splits/v2_1` take all their synthetic images from
+`DocCornerDataset_v2_1_extra`: `train_synth` for training, `val_synth` for validation (its `control_synth` is
+for the control set, in no training list); the synthetic images of the dataset itself are in no list.
+`train_recipe.sh` passes `EXTRA_DATA`, by default `DocCornerDataset_<SPLITS>_extra` next to the dataset folder.
+
 - The two lists go together; a name in both, a name twice in a list, or a name that is not a row of
-  `train`/`val`/`val_synth` (a test image, a list made for another dataset version, a typo) stops the run
-  before anything is loaded, and is named. Labels and image bytes are not compared: on a new copy of the
-  dataset run `python splits/check_v2_1.py <dataset>` first (it checks the fingerprint of every row).
+  `train`/`val`/`val_synth` or of a subfolder of `--extra_data` (a test image, a list made for another dataset
+  version, a typo) stops the run before anything is loaded, and is named. So does a listed name that is a row
+  of two folders with different contents (bytes, labels, any column); the same row in two folders is read
+  once. Labels and image bytes are not compared otherwise: on a new copy of the dataset run
+  `python splits/check_v2_1.py <dataset> <extra>` first (it checks the fingerprint of every row).
 - Without the two options nothing changes: the folders of `--train_split`/`--val_split`, as before.
 - Each shard keeps only the listed rows as soon as it is read: no other image is held in memory or decoded.
   The rows are in the order of the dataset (folder, shard, row), whatever the order of the file.
-- The cache key includes the list (`train_list_<size>_<key>`, `val_list_<size>_<key>`): a cache built from
-  other lists, or from the folders, is not reused.
-- They need `--hf_dataset` with a local dataset folder.
+- The cache key includes the list and the files of `--extra_data` (`train_list_<size>_<key>`,
+  `val_list_<size>_<key>`): a cache built from other lists, from the folders, or before a file of
+  `--extra_data` changed, is not reused.
+- They need `--hf_dataset` with a local dataset folder; `--extra_data` needs the lists.
 
 ---
 
@@ -1166,6 +1178,7 @@ Single tensor `[1, 9]`:
 ├── splits/            # Splits as lists of file names over the dataset folders
 │   ├── hash_images.py, relations.py   # perceptual hashes -> relations/groups.tsv, relations/halo.tsv.gz
 │   ├── make_v2_1.py, check_v2_1.py    # split v2.1 (v2_1/*.txt) and its checks
+│   ├── test_check_v2_1.py             # what check_v2_1.py must catch (red, then green)
 │   └── v2_1/README.md                 # method, composition, limits
 ├── bench_speed.sh     # Speed of the training scripts on the machine at hand
 ├── train_ultra.py     # Training script with OHEM support

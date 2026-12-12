@@ -29,9 +29,10 @@ of the data it trained on (test_train_record.py).
 
 --train_list/--val_list train and validate on the rows named in two text files, taken from the folders train,
 val (validation) and val_synth of the dataset (the split lists of splits/, e.g. splits/v2_1), instead of the
-split folders.
+split folders; --extra_data adds the subfolders of another folder (synthetic splits kept apart from the dataset).
 
-Extra options: --log_every, --cache_dir, --seed, --train_list, --val_list, and two whose best value depends on the GPU
+Extra options: --log_every, --cache_dir, --seed, --train_list, --val_list, --extra_data, and two whose best value
+depends on the GPU
 (bench_speed.sh measures them; the result is the same, test_train_speed.py):
   --jit                 compile the step with XLA. A step is some 5,000 small operations per batch and
                         10,000 more when the optimizer is applied; compiled, they are one block. On a CPU
@@ -171,55 +172,97 @@ def names_digest(names) -> str:
 
 
 # Where the rows of --train_list and --val_list are taken from: the folders of these names that the dataset has
-# (the validation folder is "val" in the local datasets, "validation" in the Hugging Face layout).
+# (the validation folder is "val" in the local datasets, "validation" in the Hugging Face layout), then the
+# subfolders of --extra_data.
 LIST_FOLDERS = ("train", "val", "validation", "val_synth")
 
 
-def list_folders(dataset_dir):
-    return tuple(f for f in LIST_FOLDERS if (Path(dataset_dir) / f).is_dir())
+def extra_folders(extra_dir):
+    """The subfolders of --extra_data that hold parquet shards, in name order."""
+    return sorted(p for p in Path(extra_dir).iterdir() if p.is_dir() and any(p.glob("*.parquet")))
 
 
-def read_name_lists(train_path, val_path, dataset_dir):
+def list_folders(dataset_dir, extra_dir=None):
+    """The folders the listed rows are read from, as absolute paths, in reading order."""
+    folders = [Path(dataset_dir) / f for f in LIST_FOLDERS if (Path(dataset_dir) / f).is_dir()]
+    if extra_dir is not None:
+        folders += extra_folders(extra_dir)
+    return tuple(str(p.resolve()) for p in folders)
+
+
+def folder_label(folder) -> str:
+    """A folder as messages name it: its parent and itself (the dataset and --extra_data both have a val_synth)."""
+    return f"{Path(folder).parent.name}/{Path(folder).name}"
+
+
+def rows_named(folder, wanted):
+    """Every row of the shards of `folder` whose file name is in `wanted`, as dicts, by name. 250 rows at a time."""
+    rows = {}
+    for shard in sorted(Path(folder).glob("*.parquet")):
+        for batch in pq.ParquetFile(shard).iter_batches(batch_size=250):
+            for row in batch.to_pylist():
+                if row["filename"] in wanted:
+                    rows.setdefault(row["filename"], []).append(row)
+    return rows
+
+
+def read_name_lists(train_path, val_path, dataset_dir, extra_dir=None):
     """
-    The file names of --train_list and --val_list: one per line, blank lines ignored, order irrelevant.
+    The file names of --train_list and --val_list, each with the folder it is read from ({name: folder}). In
+    the files: one name per line, blank lines ignored, order irrelevant.
 
-    Every name must be a row of the folders train, val (validation) or val_synth of the dataset: a test image, a list made
-    for another version of the dataset or a typo are refused, not ignored. A name twice in a list, or in both
-    lists, is refused too. Only the file name column of the shards is read.
+    Every name must be a row of the folders train, val (validation) or val_synth of the dataset, or of a
+    subfolder of extra_dir: a test image, a list made for another version of the dataset or a typo are refused,
+    not ignored. A name twice in a list, or in both lists, is refused too; so is a listed name that is a row of
+    two folders with different contents (bytes, labels, any column). The same row in two folders is read once,
+    from the first. Only the file name column of the shards is read, and the rows of the names in two folders.
     """
-    known = set()
-    for folder in list_folders(dataset_dir):
-        for shard in sorted((Path(dataset_dir) / folder).glob("*.parquet")):
-            known.update(pq.read_table(shard, columns=["filename"])["filename"].to_pylist())
+    if extra_dir is not None and not extra_folders(extra_dir):
+        raise ValueError(f"--extra_data: no subfolder of {extra_dir} holds parquet shards")
+    folders = list_folders(dataset_dir, extra_dir)
+    found = {}                                          # name -> the folders that have it as a row
+    for folder in folders:
+        for shard in sorted(Path(folder).glob("*.parquet")):
+            for n in pq.read_table(shard, columns=["filename"])["filename"].to_pylist():
+                found.setdefault(n, []).append(folder)
     lists = {}
     for option, path in (("--train_list", train_path), ("--val_list", val_path)):
         names = [line.strip() for line in Path(path).read_text().splitlines() if line.strip()]
         twice = sorted(n for n, count in Counter(names).items() if count > 1)
-        unknown = sorted(set(names) - known)
+        unknown = sorted(set(names) - set(found))
         if twice:
             raise ValueError(f"{option}: {len(twice)} names are listed more than once in {path}: {', '.join(twice[:5])}")
         if unknown:
             shown = ", ".join(unknown[:5]) + (", ..." if len(unknown) > 5 else "")
             raise ValueError(f"{option}: {len(unknown)} of the {len(names)} names in {path} are not rows of "
-                             f"{'/'.join(list_folders(dataset_dir))} of {dataset_dir}: {shown}")
-        lists[option] = frozenset(names)
-    both = sorted(lists["--train_list"] & lists["--val_list"])
+                             f"{', '.join(map(folder_label, folders))}: {shown}")
+        lists[option] = names
+    both = sorted(set(lists["--train_list"]) & set(lists["--val_list"]))
     if both:
         raise ValueError(f"{len(both)} names are in --train_list and in --val_list: {', '.join(both[:5])}")
-    return lists["--train_list"], lists["--val_list"]
+    shared = {n for names in lists.values() for n in names if len(found[n]) > 1}
+    if shared:
+        rows = {folder: rows_named(folder, shared) for folder in sorted({f for n in shared for f in found[n]})}
+        differ = sorted(n for n in shared if any(r != rows[found[n][0]][n][0] for f in set(found[n]) for r in rows[f][n]))
+        if differ:
+            shown = "; ".join(f"{n} ({', '.join(map(folder_label, found[n]))})" for n in differ[:5])
+            raise ValueError(f"{len(differ)} listed names are rows of two folders with different contents: {shown}")
+    return tuple({n: found[n][0] for n in lists[option]} for option in ("--train_list", "--val_list"))
 
 
 def load_split(args, role, split, resize="linear", names=None):
     """
     The rows of one role ("train", "val"), decoded and resized, as numpy arrays, and their file names: the
-    split folder `split`, or with `names` (--train_list/--val_list) exactly those rows of the folders
-    train, val (validation) and val_synth, in the order of the dataset. Rows not listed are dropped as each shard is read,
-    before decoding. With --cache_dir the arrays are kept on disk, under a key that includes the list.
+    split folder `split`, or with `names` (--train_list/--val_list, {name: folder}) exactly those rows of the
+    folders train, val (validation) and val_synth and of the subfolders of --extra_data, in the order of the
+    folders (list_folders) and of their rows. Rows not listed are dropped as each shard is read, before
+    decoding. With --cache_dir the arrays are kept on disk, under a key that includes the list and the files
+    of --extra_data.
     resize: "linear" (bilinear) or "nearest" (as the application does: train_ultra.nearest_resize).
     """
     def decode():
         if args.hf_dataset:
-            source = split if names is None else list_folders(args.hf_dataset)
+            source = split if names is None else list_folders(args.hf_dataset, args.extra_data)
             return load_hf_dataset_to_numpy(args.hf_dataset, source, args.img_size, args.num_workers, resize, names)
         if resize != "linear" or names is not None:
             raise ValueError("resize='nearest' and lists of file names need --hf_dataset")
@@ -230,7 +273,8 @@ def load_split(args, role, split, resize="linear", names=None):
     root = Path(args.hf_dataset or args.data_root)
     variant = "" if resize == "linear" else f"_{resize}"
     label, listed = (split, "") if names is None else (f"{role}_list", names_digest(sorted(names)))
-    key = hashlib.sha1(f"{root.resolve()}|{label}|{args.img_size}|{_fingerprint(root)}|{listed}".encode()).hexdigest()[:16]
+    extra = "" if not args.extra_data else f"|{Path(args.extra_data).resolve()}|{_fingerprint(Path(args.extra_data))}"
+    key = hashlib.sha1(f"{root.resolve()}|{label}|{args.img_size}|{_fingerprint(root)}|{listed}{extra}".encode()).hexdigest()[:16]
     folder = Path(args.cache_dir) / f"{label}_{args.img_size}{variant}_{key}"
     parts = ("images", "coords", "has_doc")
     if (folder / "done").exists():
@@ -707,10 +751,13 @@ def main():
                              "from run to run (see the README)")
     parser.add_argument("--train_list", type=str, default=None,
                         help="Text file of file names (one per line): train on exactly these rows, taken from the "
-                             "folders train, val (validation) and val_synth of --hf_dataset, instead of --train_split. "
-                             "With --val_list")
+                             "folders train, val (validation) and val_synth of --hf_dataset (and the subfolders of "
+                             "--extra_data), instead of --train_split. With --val_list")
     parser.add_argument("--val_list", type=str, default=None,
                         help="The same for validation, instead of --val_split. No name may be in both lists")
+    parser.add_argument("--extra_data", type=str, default=None,
+                        help="Folder of more parquet folders, kept apart from the dataset (e.g. synthetic splits): "
+                             "the lists also take their rows from each of its subfolders. With --train_list")
     parser.set_defaults(num_workers=CPUS)
     args = parser.parse_args()
 
@@ -725,6 +772,10 @@ def main():
         parser.error("--train_list and --val_list go together (one list without the other would mix a list and a split)")
     if args.train_list and not local_dataset:
         parser.error("--train_list and --val_list need --hf_dataset with a local dataset folder")
+    if args.extra_data and not args.train_list:
+        parser.error("--extra_data needs --train_list and --val_list: it only adds rows that the lists can name")
+    if args.extra_data and not Path(args.extra_data).is_dir():
+        parser.error(f"--extra_data: {args.extra_data} is not a folder")
     if args.output_dir is None:
         parser.error("--output_dir is required")
     if args.data_root is not None and args.val_split == "validation":
@@ -732,7 +783,7 @@ def main():
     train_names = val_names = None
     if args.train_list:
         try:
-            train_names, val_names = read_name_lists(args.train_list, args.val_list, args.hf_dataset)
+            train_names, val_names = read_name_lists(args.train_list, args.val_list, args.hf_dataset, args.extra_data)
         except ValueError as exc:
             parser.error(str(exc))
 
@@ -755,6 +806,10 @@ def main():
                     "lists": None if not args.train_list else {
                         role: {"path": str(Path(path).resolve()), "names": len(listed), "sha256": sha256(Path(path).read_bytes())}
                         for role, path, listed in (("train", args.train_list, train_names), ("val", args.val_list, val_names))},
+                    "extra_data": None if not args.extra_data else {
+                        "path": str(Path(args.extra_data).resolve()),
+                        "folders": [p.name for p in extra_folders(args.extra_data)],
+                        "files_sha1": hashlib.sha1(_fingerprint(Path(args.extra_data)).encode()).hexdigest()},
                     "splits": {}}}
     config = {**vars(args), "platform": platform, "mixed_precision": mixed_precision, "script": "train_fast.py", "run": run}
     write_config(output_dir, config)

@@ -9,8 +9,10 @@
 #   stride 16; the document-presence output reads that level through a small block of its own. About 37%
 #   of the weights.
 #   SPLITS=v2_1 (default): train and validation are the lists splits/v2_1/train.txt and val.txt (whole groups
-#   of related images, no copy of a validation image in training; see splits/v2_1/README.md). SPLITS=original:
-#   the folders train and val of the dataset, as the production run v2_recipe_224_r2 was trained.
+#   of related images, no copy of a validation image in training; see splits/v2_1/README.md). Their synthetic
+#   validation images are in the folder EXTRA_DATA (default: DocCornerDataset_<SPLITS>_extra next to
+#   <dataset_dir>), passed as --extra_data. SPLITS=original: the folders train and val of the dataset, as the
+#   production run v2_recipe_224_r2 was trained.
 #   SEED (default 0), CACHE_DIR (default <output_dir>/cache).
 #   The remaining arguments go to train_fast.py and win over the recipe.
 #
@@ -21,7 +23,7 @@
 # from was not recorded: here the backbone starts from the ImageNet weights. The log goes to
 # <output_dir>/<experiment_name>.log as well as to the terminal.
 set -euo pipefail
-[ $# -ge 3 ] || { sed -n '2,22p' "$0"; exit 1; }
+[ $# -ge 3 ] || { sed -n '2,24p' "$0"; exit 1; }
 DS=$1; OUT=$2; NAME=$3; shift 3
 SIZE=224
 if [ $# -gt 0 ] && [[ $1 != -* ]]; then SIZE=$1; shift; fi
@@ -37,7 +39,10 @@ SPLITS=${SPLITS:-v2_1}
 case $SPLITS in
     original) DATA_ARGS=(--train_split train --val_split validation) ;;
     *) [ -f "$HERE/splits/$SPLITS/train.txt" ] || { echo "no lists in $HERE/splits/$SPLITS"; exit 1; }
-       DATA_ARGS=(--train_list "$HERE/splits/$SPLITS/train.txt" --val_list "$HERE/splits/$SPLITS/val.txt") ;;
+       EXTRA_DATA=${EXTRA_DATA:-$(dirname "$DS")/DocCornerDataset_${SPLITS}_extra}
+       [ -d "$EXTRA_DATA" ] || { echo "no folder $EXTRA_DATA: the lists of splits/$SPLITS name its rows (set EXTRA_DATA)"; exit 1; }
+       DATA_ARGS=(--train_list "$HERE/splits/$SPLITS/train.txt" --val_list "$HERE/splits/$SPLITS/val.txt"
+                  --extra_data "$EXTRA_DATA") ;;
 esac
 
 mkdir -p "$OUT"

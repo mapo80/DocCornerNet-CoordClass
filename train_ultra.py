@@ -530,19 +530,20 @@ def nearest_resize(rgb, size):
 
 
 def load_dataset_from_parquet(parquet_dir: str, split, img_size: int, num_workers: int = 8, resize: str = "linear",
-                              only: frozenset = None):
+                              only: dict = None):
     """
     Load dataset directly from local Parquet files (no HF caching).
 
     Args:
         parquet_dir: Path to local Parquet directory (e.g., './hf_dataset')
-        split: Split name ('train', 'validation', 'test'), or a tuple of split names: their folders are read
-               one after the other
+        split: Split name ('train', 'validation', 'test'), or a tuple of split names or folder paths: their
+               folders are read one after the other
         img_size: Target image size
         num_workers: Number of workers for parallel processing
         resize: "linear" (bilinear) or "nearest" (as the application: see nearest_resize)
-        only: if given, the file names to load. Each shard keeps only those rows as soon as it is read: the
-              other images are neither kept nor decoded. Every name must be found.
+        only: if given, the file names to load, each with the element of `split` it is read from
+              ({name: split}). Each shard keeps only those rows as soon as it is read: the other images are
+              neither kept nor decoded. Every name must be found, once.
 
     Returns:
         images: np.ndarray [N, H, W, 3] uint8
@@ -588,8 +589,8 @@ def load_dataset_from_parquet(parquet_dir: str, split, img_size: int, num_worker
     print(f"Loading {'+'.join(splits)} from local Parquet: {', '.join(map(str, split_paths))}", flush=True)
     start_time = time.time()
 
-    # Find all parquet files, folder after folder
-    parquet_files = [pf for p in split_paths for pf in sorted(p.glob("*.parquet"))]
+    # Find all parquet files, folder after folder, with the split each one belongs to
+    parquet_files = [(one, pf) for one, p in zip(splits, split_paths) for pf in sorted(p.glob("*.parquet"))]
     if not parquet_files:
         raise FileNotFoundError(f"No .parquet files found in {', '.join(map(str, split_paths))}")
 
@@ -604,11 +605,12 @@ def load_dataset_from_parquet(parquet_dir: str, split, img_size: int, num_worker
     print(f"  Reading parquet files (parallel, {num_workers} workers)...", flush=True)
     read_start = time.time()
 
-    def read_parquet_file(pf):
+    def read_parquet_file(one_pf):
+        one, pf = one_pf
         if only is None:
             return pq.read_table(pf)
         # The names first: a shard without listed rows is not read, the others are cut at once.
-        keep = pa.array([n in only for n in pq.read_table(pf, columns=["filename"])["filename"].to_pylist()])
+        keep = pa.array([only.get(n) == one for n in pq.read_table(pf, columns=["filename"])["filename"].to_pylist()])
         return pq.read_table(pf).filter(keep) if keep.true_count else None
 
     with ThreadPoolExecutor(max_workers=min(num_workers, len(parquet_files))) as executor:
@@ -627,7 +629,7 @@ def load_dataset_from_parquet(parquet_dir: str, split, img_size: int, num_worker
     print(f"  Parquet read: {read_time:.1f}s", flush=True)
     if only is not None:
         found = combined["filename"].to_pylist()
-        missing = sorted(only - set(found))
+        missing = sorted(set(only) - set(found))
         if missing or len(found) != len(set(found)):
             raise ValueError(f"of the {len(only)} listed names {len(missing)} are not in {', '.join(map(str, split_paths))} "
                              f"({', '.join(missing[:5])}) and {len(found) - len(set(found))} are there more than once")
@@ -732,7 +734,7 @@ def load_dataset_from_parquet(parquet_dir: str, split, img_size: int, num_worker
 
 
 def load_hf_dataset_to_numpy(hf_dataset: str, split, img_size: int, num_workers: int = 64, resize: str = "linear",
-                             only: frozenset = None):
+                             only: dict = None):
     """
     Load dataset from HuggingFace (Hub or local Parquet files).
 
@@ -742,7 +744,8 @@ def load_hf_dataset_to_numpy(hf_dataset: str, split, img_size: int, num_workers:
         split: Split name ('train', 'validation', 'test'); a tuple of names for a local Parquet directory
         img_size: Target image size
         num_workers: Number of workers for parallel processing
-        only: the file names to load (local Parquet directory only), see load_dataset_from_parquet
+        only: the file names to load and the split each is read from (local Parquet directory only), see
+              load_dataset_from_parquet
 
     Returns:
         images: np.ndarray [N, H, W, 3] uint8
