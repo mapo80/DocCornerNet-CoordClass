@@ -402,6 +402,18 @@ class TestGenerator(unittest.TestCase):
         photo = rng.integers(0, 255, (200, 300, 3)).astype(np.uint8)
         self.assertEqual(content_box(photo), (0, 0, 300, 200))
 
+    def test_same_document_groups_never_span_formats(self):
+        """Groups are connected components of 'looks the same': chains of similar thumbnails merged cards, receipts
+        and A4 sheets into one physical document (train v2.1: a group of 102 photos, 61 cards, 31 receipts, 10 sheets).
+        One physical document has one format."""
+        m = script_module()
+        rng = np.random.default_rng(0)
+        base = rng.integers(0, 255, (60, 90, 3)).astype(np.uint8)
+        fmt = {"card": dict(CARD), "receipt": {"name": "receipt", "area": [11000.0, 14000.0], "aspect": 2.5}}
+        docs = [{"flat": base, "format": fmt["card"]}, {"flat": base.copy(), "format": fmt["card"]},
+                {"flat": base.copy(), "format": fmt["receipt"]}]
+        self.assertEqual(m.same_document_groups(docs), [[0, 1], [2]])
+
     def test_plan(self):
         from make_synthetic import plan
         p = plan(600, 100, np.random.default_rng(1))

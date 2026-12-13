@@ -8,13 +8,19 @@
           a smaller document). Only real photos (not the synthetic ones of a list). Other photos give windows with no
           document (--empty_per_source of them per source). Every pixel is real and nothing is retouched;
           the photos are reviewed by eye afterwards (curate_scenes.py).
+          --pose anywhere (make_synthetic.py --pose anywhere): every real photo of the list with a labelled document
+          is a scene, also one the source stretched to a square, with a scale when physical.reference gives one;
+          kept if a window of short side make_synthetic.MIN_SIDE_ANYWHERE leaves out its document and, with a
+          scale, if a card can cover at most SMALL_AREA[1] of one at the smallest SCALE_RATIO (make_synthetic.small_fits:
+          a close-up of a document leaves no room for a small one); at most --per_source_scenes per source. No scene
+          is kept for empty images only (--empty_per_source is not used).
   docs  : photos whose document will be cut out and pasted: label inside the frame, at least 10% of it, and a
           known physical format (physical.document_format), at most --per_source_docs per source (2.5 x for
           physically small documents), at most n_docs in all; --formats: only documents of these formats.
 
 usage: python extract_sources.py <DocCornerDataset_root> <split[,split...]> <work_dir> --only names.txt
                                  [--n_docs N] [--per_source_docs N] [--per_source_scenes N] [--empty_per_source N]
-                                 [--formats name[,name...]]
+                                 [--formats name[,name...]] [--pose physical|anywhere]
   <split>: folders of the dataset to read (e.g. train,val); --only: the photos that may be used (one name per line).
   Documents only (a pool of documents to paste, e.g. for substitute_documents.py): --per_source_scenes 0 --empty_per_source 0.
 writes <work_dir>/sources.json, scenes/, docs/. Reads one parquet shard at a time.
@@ -30,11 +36,11 @@ import make_synthetic as ms
 import physical
 
 args = sys.argv[1:]
-opts = {"--only": None, "--n_docs": "100000", "--per_source_docs": "100000", "--per_source_scenes": "100000", "--empty_per_source": "20", "--formats": None}
+opts = {"--only": None, "--n_docs": "100000", "--per_source_docs": "100000", "--per_source_scenes": "100000", "--empty_per_source": "20", "--formats": None, "--pose": "physical"}
 for k in list(opts):
     if k in args:
         i = args.index(k); opts[k] = args[i + 1]; del args[i:i + 2]
-if opts["--only"] is None or len(args) != 3:
+if opts["--only"] is None or len(args) != 3 or opts["--pose"] not in ("physical", "anywhere"):
     sys.exit(__doc__)
 ds, split, work = args
 N_DOCS, CAP_DOCS, CAP_SCENES, CAP_EMPTY = (int(opts[k]) for k in ("--n_docs", "--per_source_docs", "--per_source_scenes", "--empty_per_source"))
@@ -42,6 +48,7 @@ COLS = ["corner_tl_x", "corner_tl_y", "corner_tr_x", "corner_tr_y", "corner_br_x
 SMALL = ("card", "passport_page", "receipt")
 SCENE_SIDE = 1600
 CARD_AREA = float(np.mean(physical.FORMATS["card"][:2]))
+ANYWHERE = opts["--pose"] == "anywhere"
 source = lambda n: re.sub(r"_\d+$", "", n.rsplit(".", 1)[0])
 rng = np.random.default_rng(7)
 only = {l.strip() for l in open(opts["--only"]) if l.strip()}
@@ -92,14 +99,15 @@ for f in rng.permutation(sorted(f for sp in split.split(",") for f in glob.glob(
                 fh.write(data)
             out["docs"].append({"file": name, "source": s, "label": [round(float(x), 5) for x in lab], "area": round(area, 4), "format": fmt})
             count["docs"][s] += 1
-        if not physical.is_native(s, w, h):
+        if not ANYWHERE and not physical.is_native(s, w, h):
             continue
         sw, sh = scene_size(w, h)
         ref = physical.reference(s, q, w, h)
         label = [round(float(x), 5) for x in lab]
-        want_scale = ref is not None and count["scenes"][s] < CAP_SCENES
-        want_empty = count["empty"][s] < CAP_EMPTY
-        if not (want_scale or want_empty) or ms.scene_geometry(dict(label=label, width=sw, height=sh))["max_window"] == 0:
+        side = ms.MIN_SIDE_ANYWHERE if ANYWHERE else ms.MIN_WINDOW_SIDE
+        want_scale = (ANYWHERE or ref is not None) and count["scenes"][s] < CAP_SCENES
+        want_empty = not ANYWHERE and count["empty"][s] < CAP_EMPTY
+        if not (want_scale or want_empty) or ms.scene_geometry(dict(label=label, width=sw, height=sh), side)["max_window"] == 0:
             continue
         img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
         x0, y0, x1, y1 = ms.content_box(img)                      # bars of one colour added by the source are cut away
@@ -110,10 +118,15 @@ for f in rng.permutation(sorted(f for sp in split.split(",") for f in glob.glob(
                 continue
             label = [round(float(v), 5) for v in (q / [w, h]).ravel()]
             sw, sh = scene_size(w, h)
-            if ms.scene_geometry(dict(label=label, width=sw, height=sh))["max_window"] == 0:
+            if ms.scene_geometry(dict(label=label, width=sw, height=sh), side)["max_window"] == 0:
                 continue
         small = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA) if (sw, sh) != (w, h) else img
-        if want_scale and card_lies(dict(label=label, ref=ref, width=sw, height=sh), small):
+        if ANYWHERE:
+            if ref is not None and not ms.small_fits(ms.scene_geometry(dict(label=label, ref=ref, width=sw, height=sh), side),
+                                                     physical.FORMATS["card"][0]):
+                continue
+            count["scenes"][s] += 1
+        elif want_scale and card_lies(dict(label=label, ref=ref, width=sw, height=sh), small):
             count["scenes"][s] += 1
         elif want_empty:
             count["empty"][s] += 1
@@ -131,6 +144,8 @@ for f in rng.permutation(sorted(f for sp in split.split(",") for f in glob.glob(
                               "paper_rgb": [round(float(v), 1) for v in paper]})
     del meta, imgs
 json.dump(out, open(os.path.join(work, "sources.json"), "w"), indent=0)
+n_ref = sum(e["ref"] is not None for e in out["scenes"])
+kind = f"scenes ({n_ref} with a scale)" if ANYWHERE else "scenes with a scale"
 print(f"{sum(seen.values())} photos read; {len(out['docs'])} documents from {len(count['docs'])} sources; "
-      f"{sum(count['scenes'].values())} scenes with a scale from {len(count['scenes'])} sources {dict(count['scenes'].most_common())}; "
+      f"{sum(count['scenes'].values())} {kind} from {len(count['scenes'])} sources {dict(count['scenes'].most_common())}; "
       f"{sum(count['empty'].values())} scenes for empty images only from {len(count['empty'])} sources -> {work}")

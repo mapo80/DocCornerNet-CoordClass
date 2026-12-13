@@ -5,7 +5,11 @@
 Checks (exit 1 if one fails): same schema as the dataset; every scene and document photo listed in
 <sources.txt>; corners in [0, 1], clockwise, first corner = argmin(x + y) in normalised coordinates;
 no EXIF in the JPEGs; provenance.jsonl has one line per image, with the same names.
-no scene source above 30% of the images; every document at the physical scale of its scene photo.
+no scene source above 30% of the images; every document at the physical scale of its scene photo (pose "physical"
+of make_synthetic.py). Pose "anywhere" (provenance "pose_mode"): instead, every document covers 2-10% of the frame,
+and on a scene with a scale measures 0.4..1.3 times its physical size (length; recomputed from its pixels per mm,
+the local scale of the plane and that of the reference, and equal to the recorded scale_ratio); without a scale
+no ratio is recorded.
 A split of substitute_documents.py (provenance "kind": "substitution": a real photo with its document replaced) is
 checked against the rules of that tool instead of the pose: the label is the original label of the photo with its
 corners reordered (label_permutation), at least 10 degrees from changing its first corner, below 20% of the frame;
@@ -138,13 +142,31 @@ else:
     src_share = collections.Counter(p["scene_source"] for p in prov.values())
     print("scene sources:", dict(src_share.most_common()))
     check(max(src_share.values()) <= 0.30 * len(prov) + 1, f"no scene source above 30% of the images (largest {max(src_share.values()) / len(prov):.1%})")
-    scale = np.array([p["px_per_mm"] / p["ref_px_per_mm"] for p in pd]) ** 2
-    plane = np.array([p["plane_scale"] for p in pd])
-    print("scale: (pixels per mm^2 of the pasted document) / (that of the reference document): p5 %.2f p50 %.2f p95 %.2f; "
-          "local scale of the plane where it lies / at the reference: p5 %.2f p50 %.2f p95 %.2f" % (*np.percentile(scale, [5, 50, 95]), *np.percentile(plane, [5, 50, 95])))
-    check(np.allclose(scale, plane, rtol=0.05), "every document at the physical scale of its scene (pixels per mm^2 = local scale of the plane, within 5%)")
+    phys = [p for p in pd if p["pose_mode"] == "physical"]
+    anyw = [p for p in pd if p["pose_mode"] == "anywhere"]
+    check(len(phys) + len(anyw) == len(pd), f"pose of every document physical or anywhere ({len(phys)} + {len(anyw)} of {len(pd)})")
+    if phys:
+        scale = np.array([p["px_per_mm"] / p["ref_px_per_mm"] for p in phys]) ** 2
+        plane = np.array([p["plane_scale"] for p in phys])
+        print("scale: (pixels per mm^2 of the pasted document) / (that of the reference document): p5 %.2f p50 %.2f p95 %.2f; "
+              "local scale of the plane where it lies / at the reference: p5 %.2f p50 %.2f p95 %.2f" % (*np.percentile(scale, [5, 50, 95]), *np.percentile(plane, [5, 50, 95])))
+        check(np.allclose(scale, plane, rtol=0.05), "every document at the physical scale of its scene (pixels per mm^2 = local scale of the plane, within 5%)")
+    if anyw:
+        a = np.array([p["area"] for p in anyw])
+        check(a.min() >= 0.02 and a.max() <= 0.10, f"pose anywhere: documents between 2% and 10% of the frame (min {a.min():.4f}, max {a.max():.4f})")
+        sc = [p for p in anyw if p["scene_scale"]]
+        ratio = np.array([np.sqrt(p["px_per_mm"] ** 2 / (p["plane_scale"] * p["ref_px_per_mm"] ** 2)) for p in sc])
+        rec = np.array([p["scale_ratio"] for p in sc])
+        if sc:
+            print("pose anywhere, scenes with a scale: %d images; pasted / physical size (length): min %.3f p5 %.3f p50 %.3f p95 %.3f max %.3f"
+                  % (len(sc), ratio.min(), *np.percentile(ratio, [5, 50, 95]), ratio.max()))
+        check(not sc or (ratio.min() >= 0.4 * 0.995 and ratio.max() <= 1.3 * 1.005 and np.allclose(ratio, rec, rtol=0.01)),
+              "pose anywhere: with a scale, pasted size 0.4..1.3 x the physical size, as recorded")
+        check(all(p["scale_ratio"] is None for p in anyw if not p["scene_scale"]), "pose anywhere: no scale ratio without a scale")
+        print("pose anywhere: %d images on a scene with a scale, %d without" % (len(sc), len(anyw) - len(sc)))
     busy = np.array([p["busy_share"] for p in pd])
-    print("busy cells under the document and its margin: max %.3f, share of documents with none %.2f" % (busy.max(), (busy == 0).mean()))
+    print("busy cells under the document and its margin: max %.3f, share of documents with none %.2f, p50 %.3f p90 %.3f"
+          % (busy.max(), (busy == 0).mean(), *np.percentile(busy, [50, 90])))
 
 # contact sheet: 20 images per area band, in name order
 pick = []

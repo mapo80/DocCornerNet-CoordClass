@@ -39,16 +39,48 @@ Corner order, as in the real labels: clockwise on screen, first corner = argmin(
 first. No shadow is drawn. The label is the target quadrilateral, exact by construction. Normalised coordinates are
 pixel edge coordinates divided by the frame size (pixel i covers i..i+1).
 
+Pose "anywhere" (--pose anywhere): small documents, many of them, on all kinds of background. Steps 1, 4, 5 and 7
+as above (window without the scene's own document, same cut-out, colours, opaque paste with no shadow, tilt and
+distance from the border); what changes:
+  - scenes: every real photo of the list with a labelled document (extract_sources.py --pose anywhere), with a scale
+    (physical.reference) or without one (a document of unknown size, or a photo the source stretched to a square).
+    A window has a short side of at least MIN_SIDE_ANYWHERE pixels of the photo: the model (224 x 224) never
+    enlarges it more than 1.5 times. Without a scale its short side is drawn between WINDOW_FILL (60%) of that of
+    the largest free window and the largest: as much of the photo, and as many of its pixels, as it allows (many
+    scenes are photos the source squeezed to 640 x 640, with free strips of about 200 pixels).
+  - size: the document covers SMALL_AREA of the frame, 60% of the images in SMALL_BANDS[0] (2-5%) and 40% in
+    SMALL_BANDS[1] (5-10%), uniform within the band. On a scene with a scale the pose is kept only if the pasted
+    document measures SCALE_RATIO (0.4..1.3) times its physical size, as a LENGTH: sqrt(pasted pixel area / pixel
+    area of its physical size on the plane where it lies) (no card as large as a sheet or as small as a key).
+    Without a scale the size is free within the band.
+  - place: anywhere in the window (on objects, edges, folds too); the window never holds the scene's document
+    nor the margin around it, so the pasted one never lies on it or against it. busy_share records the share of
+    busy cells (object edges, relief: EDGE_BUSY, SHADE_BUSY) under the document and its margin.
+  - perspective: on a scene with a scale the document lies on the plane of the scene's document (as above). Without
+    one, the camera looks at the document's centre (frontal pose) from a slightly oblique view, as a hand-held
+    photo of a document on a table: pitch (top side farther) uniform in 0..MAX_PITCH degrees in 3 of 4 images and
+    0..MAX_PITCH/3 the other way otherwise, yaw uniform within +-MAX_YAW, focal length = the diagonal of the window
+    (a phone camera, about 53 degrees across the diagonal). The perspective is then mild: the document is small.
+  - variety: scene photos as above (at most --scene_uses images each), a scene source and a document source at most
+    ANYWHERE_SHARE of the images each.
+  - --part k/n: one of n disjoint parts of a run, for parallel processes: the scene photos with crc32(name) % n == k
+    and the physical documents with index % n == k; images named syn_{k * 100000 + i}. The parts of one run never
+    share a scene photo or a physical document, so the caps of each part hold for their union.
+labels.json records for every image pose_mode, scene_scale (the scene had a scale), scale_ratio (as above; 1 in the
+physical pose; None without a scale), busy_share, and the perspective of a frontal pose.
+
 usage: python make_synthetic.py <work_dir> <sam_hq_vit_b.pth> <out_dir> [n_images] [seed] [--empty N] [--scene_uses K]
+                                [--pose physical|anywhere] [--part k/n]
   --empty N: how many of the n_images have no document (default 15%).
   --scene_uses K: images one scene photo may give (default 3).
+  --pose: physical (default, steps 1-7) or anywhere (above).
   reads  <work_dir>/sources.json, scenes/, docs/     (from extract_sources.py)
   writes <out_dir>/images/*.jpg, labels.json (pose, scale, place and edge measures of every image),
          documents.json (edge measures of every candidate document, accepted or not), and for the first 60 images
          preview/*.jpg (label drawn) with an index.html. Masks are cached in <work_dir>/masks/.
-Same inputs and seed -> the same files, byte for byte. CPU only (HQ-SAM with 4 threads).
+Same inputs and seed (and part) -> the same files, byte for byte. CPU only (HQ-SAM with 4 threads).
 """
-import collections, functools, html, json, os, sys
+import collections, functools, html, json, os, sys, zlib
 import cv2
 import numpy as np
 
@@ -80,6 +112,20 @@ SCALE_RANGE = (0.4, 2.5)   # local scale of the plane (area) where the document 
 SOURCE_SHARE = 0.30        # images one scene source may give, as a share of the images asked
 SCENE_USES = 3             # default of --scene_uses
 DEAD_AFTER = 3             # tries after which a scene photo that never held a document of a format is not tried again for it
+# pose "anywhere"
+SMALL_AREA = (0.02, 0.10)                  # share of the frame covered by the document
+SMALL_BANDS = ((0.02, 0.05), (0.05, 0.10)) # the two bands, SMALL_LOW_SHARE of the documents in the first
+SMALL_LOW_SHARE = 0.6
+SCALE_RATIO = (0.4, 1.3)                   # pasted / physical size (length), on a scene with a scale
+MIN_SIDE_ANYWHERE = 150                    # short side of a window, photo pixels (224 / 1.5)
+WINDOW_FILL = 0.6                          # no scale: short side of the window at least this share of the largest one
+ANYWHERE_SHARE = 0.25                      # images one scene source, or one document source, may give
+ANYWHERE_DOC_SIDE = 480                    # long side of a rectified document kept in memory (pasted at most ~490 px)
+GROUP_DOC_SIDE = 64                        # long side of the documents compared to find the same physical document
+MAX_PITCH, MAX_YAW = 25.0, 10.0            # frontal pose: tilt of the document plane (degrees)
+POSE_TRIES = 40                            # poses tried on one scene photo for one document
+SCENES_PER_DOCUMENT = 25                   # scene photos tried for one document before the next document
+PART_STRIDE = 100000                       # --part k: images syn_{k * PART_STRIDE + i}
 
 
 # ---------------------------------------------------------------- geometry
@@ -236,37 +282,18 @@ def document_mask(work, ckpt, entry, img):
     return mask
 
 
-def load_documents(work, ckpt):
+def load_documents(work, ckpt, max_side=MAX_DOC_SIDE):
+    """Accepted documents, rectified to the proportions of their format with the long side at most max_side, and the
+    edge measures of every candidate."""
     kept, report = [], []
     entries = json.load(open(os.path.join(work, "sources.json")))["docs"]
     for i, e in enumerate(entries):
-        img = cv2.imread(os.path.join(work, "docs", e["file"]))
-        h, w = img.shape[:2]
-        mask = document_mask(work, ckpt, e, img)
-        lab = label_to_cv(e["label"], w, h)
-        edge = edge_agreement(mask, lab)
-        ok = accepted(edge)
-        report.append(dict(file=e["file"], source=e["source"], format=e["format"]["name"], accepted=ok, **edge))
+        d, edge = rectified_document(work, ckpt, e, max_side)
+        report.append(dict(file=e["file"], source=e["source"], format=e["format"]["name"], accepted=d is not None, **edge))
         if (i + 1) % 100 == 0:
             print(f"documents: {i + 1}/{len(entries)} measured", flush=True)
-        if not ok:
-            continue
-        wr, hr = edge["rect"]
-        H = cv2.getPerspectiveTransform(lab, to_rect(wr, hr))
-        flat = cv2.warpPerspective(img, H, (wr, hr), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        mask_rect = cv2.warpPerspective(mask * 255, H, (wr, hr), flags=cv2.INTER_LINEAR)
-        inside = mask_rect > 200
-        paper = np.percentile(flat[inside], 85, axis=0) if inside.sum() > 100 else np.array([200.0, 200.0, 200.0])
-        alpha = document_alpha(mask_rect)
-        # the proportions of its physical format, same area; the long side stays the long side of the label
-        asp = e["format"]["aspect"]
-        a = np.sqrt(asp) if wr >= hr else 1 / np.sqrt(asp)
-        s = min(1.0, MAX_DOC_SIDE / (np.sqrt(wr * hr) * max(a, 1 / a)))
-        size = (max(8, int(round(np.sqrt(wr * hr) * a * s))), max(8, int(round(np.sqrt(wr * hr) / a * s))))
-        shrink = cv2.INTER_AREA if size[0] * size[1] < wr * hr else cv2.INTER_LINEAR
-        flat = cv2.resize(flat, size, interpolation=shrink)
-        alpha = cv2.resize(alpha, size, interpolation=shrink)
-        kept.append(dict(file=e["file"], source=e["source"], format=e["format"], flat=flat, alpha=alpha, paper=paper, rect=size, edge=edge))
+        if d is not None:
+            kept.append(d)
     n_cov = sum(r["coverage"] < MIN_COVERAGE for r in report)
     n_in = sum(max(r["inset"]) > MAX_INSET for r in report)
     n_out = sum(max(r["outset"]) > MAX_OUTSET for r in report)
@@ -275,11 +302,40 @@ def load_documents(work, ckpt):
     return kept, report
 
 
+def rectified_document(work, ckpt, e, max_side):
+    """(document, edge measures) of the docs entry e; document = None when its mask does not reach the label."""
+    img = cv2.imread(os.path.join(work, "docs", e["file"]))
+    h, w = img.shape[:2]
+    mask = document_mask(work, ckpt, e, img)
+    lab = label_to_cv(e["label"], w, h)
+    edge = edge_agreement(mask, lab)
+    if not accepted(edge):
+        return None, edge
+    wr, hr = edge["rect"]
+    H = cv2.getPerspectiveTransform(lab, to_rect(wr, hr))
+    flat = cv2.warpPerspective(img, H, (wr, hr), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    mask_rect = cv2.warpPerspective(mask * 255, H, (wr, hr), flags=cv2.INTER_LINEAR)
+    inside = mask_rect > 200
+    paper = np.percentile(flat[inside], 85, axis=0) if inside.sum() > 100 else np.array([200.0, 200.0, 200.0])
+    alpha = document_alpha(mask_rect)
+    # the proportions of its physical format, same area; the long side stays the long side of the label
+    asp = e["format"]["aspect"]
+    a = np.sqrt(asp) if wr >= hr else 1 / np.sqrt(asp)
+    s = min(1.0, max_side / (np.sqrt(wr * hr) * max(a, 1 / a)))
+    size = (max(8, int(round(np.sqrt(wr * hr) * a * s))), max(8, int(round(np.sqrt(wr * hr) / a * s))))
+    shrink = cv2.INTER_AREA if size[0] * size[1] < wr * hr else cv2.INTER_LINEAR
+    flat = cv2.resize(flat, size, interpolation=shrink)
+    alpha = cv2.resize(alpha, size, interpolation=shrink)
+    return dict(file=e["file"], source=e["source"], format=e["format"], flat=flat, alpha=alpha, paper=paper, rect=size, edge=edge), edge
+
+
 def same_document_groups(docs):
     """Accepted documents grouped by physical document (lists of indices, in order). The dataset holds the
     same photo under several sources (e.g. business_cards_n3hbf and sdf_n0tlb) and several photos of one
     card. Two documents are the same when the normalised correlation of their rectified 48 x 48 grey
-    thumbnails, best of the 4 quarter turns, is at least SAME_DOC_CORR; groups are connected components.
+    thumbnails, best of the 4 quarter turns, is at least SAME_DOC_CORR, and they have the same format (one physical
+    document has one format: chains of similar thumbnails merged cards, receipts and sheets); groups are connected
+    components.
     On the control documents the groups do not change between 0.8 and 0.85 (442 accepted -> 250 groups);
     below 0.75 different pages with a similar layout start to merge."""
     def thumb(x):
@@ -295,7 +351,8 @@ def same_document_groups(docs):
         while parent[i] != i:
             parent[i] = parent[parent[i]]; i = parent[i]
         return i
-    for i, j in zip(*np.nonzero(np.triu(best >= SAME_DOC_CORR, 1))):
+    fmt = np.array([d["format"]["name"] for d in docs])
+    for i, j in zip(*np.nonzero(np.triu((best >= SAME_DOC_CORR) & (fmt[:, None] == fmt[None, :]), 1))):
         parent[root(int(i))] = root(int(j))
     groups = {}
     for i in range(len(docs)):
@@ -314,8 +371,8 @@ def forbidden_cells(label, w, h, gw, gh):
     return cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))) > 0
 
 
-def largest_window(forbid, cell):
-    """Area (photo pixels^2) of the largest window (sides >= MIN_WINDOW_SIDE, proportions within 2:1) with no
+def largest_window(forbid, cell, min_side=MIN_WINDOW_SIDE):
+    """Area (photo pixels^2) of the largest window (sides >= min_side, proportions within 2:1) with no
     forbidden cell; cell = photo pixels per cell. Exhaustive over the rows of a grid of at most 64 cells."""
     k = int(np.ceil(max(forbid.shape) / 64))
     if k > 1:
@@ -333,19 +390,21 @@ def largest_window(forbid, cell):
             d = np.diff(np.concatenate([[0], free.astype(np.int8), [0]]))
             ww = float((np.flatnonzero(d == -1) - np.flatnonzero(d == 1)).max()) * cell
             ww, hh = min(ww, 2 * hh), min(hh, 2 * ww)
-            if min(ww, hh) >= MIN_WINDOW_SIDE:
+            if min(ww, hh) >= min_side:
                 best = max(best, ww * hh)
     return best
 
 
-def scene_geometry(sc):
-    """What is known of a scene photo without reading it: grid size, forbidden cells, largest window, and for a
-    photo with a reference document its plane (H), centre (plane mm), area (mm^2) and local scale there."""
+def scene_geometry(sc, min_side=MIN_WINDOW_SIDE):
+    """What is known of a scene photo without reading it: grid size, forbidden cells, largest window (short side at
+    least min_side), and for a photo with a reference document its plane (H), centre (plane mm), area (mm^2) and
+    local scale there."""
     w, h = sc["width"], sc["height"]
     g = GRID / max(w, h)
     gw, gh = max(1, int(round(w * g))), max(1, int(round(h * g)))
     forbid = forbidden_cells(sc["label"], w, h, gw, gh)
-    geo = dict(w=w, h=h, gw=gw, gh=gh, cell=w / gw, forbid=forbid, max_window=largest_window(forbid, w / gw))
+    geo = dict(w=w, h=h, gw=gw, gh=gh, cell=w / gw, forbid=forbid, min_side=min_side,
+               max_window=largest_window(forbid, w / gw, min_side))
     if sc.get("ref"):
         H, centre, area = plane_of_reference(sc["label"], sc["ref"], w, h)
         Hinv = np.linalg.inv(H)
@@ -547,7 +606,9 @@ def place_document(geo, busy, surface, d, near, rng, why):
                             first_corner_margin=round(margin, 3), xy_margin=round(float(s[1] - s[0]), 5),
                             doc_area_mm2=round(area, 1), ref_area_mm2=round(geo["ref_area"], 1),
                             plane_scale=round(scale, 4), busy_share=round(float(b.mean()), 4),
-                            px_per_mm=round(float(np.sqrt(A / area)), 4), ref_px_per_mm=round(float(np.sqrt(geo["ref_scale"])), 4))
+                            px_per_mm=round(float(np.sqrt(A / area)), 4), ref_px_per_mm=round(float(np.sqrt(geo["ref_scale"])), 4),
+                            perspective="plane",
+                            scale_ratio=round(float(np.sqrt(A / (area * local_scale(geo["H"], P)))), 4))
     return None
 
 
@@ -563,6 +624,190 @@ def empty_window(geo, rng):
         c = geo["cell"]
         if not geo["forbid"][int(y0 // c):int(np.ceil((y0 + wh) / c)), int(x0 // c):int(np.ceil((x0 + ww) / c))].any():
             return x0, y0, ww, wh
+    return None
+
+
+# ---------------------------------------------------------------- 3b. placement "anywhere"
+def small_fits(geo, area_mm2):
+    """A document of that physical area can cover at most SMALL_AREA[1] of some window of a scene photo with a scale,
+    at the smallest SCALE_RATIO (on the free cells where the plane is the smallest, within SCALE_RANGE)."""
+    return SCALE_RATIO[0] ** 2 * area_mm2 * geo["ref_scale"] * geo["min_scale"] <= SMALL_AREA[1] * geo["max_window"]
+
+
+def free_window(geo, ww, wh, rng):
+    """Top-left corner (x0, y0), photo pixels, of a ww x wh window with no forbidden cell, drawn among all such
+    places on the grid; None if there is none."""
+    W, H, c = geo["w"], geo["h"], geo["cell"]
+    if ww > W or wh > H:
+        return None
+    nx, ny = int(np.ceil(ww / c)) + 1, int(np.ceil(wh / c)) + 1
+    S = cv2.integral(geo["forbid"].astype(np.uint8))
+    if ny > geo["gh"] or nx > geo["gw"]:
+        nx, ny = min(nx, geo["gw"]), min(ny, geo["gh"])
+    box = S[ny:, nx:] - S[:-ny, nx:] - S[ny:, :-nx] + S[:-ny, :-nx]       # forbidden cells in the box at each corner
+    ys, xs = np.nonzero(box == 0)
+    order = rng.permutation(len(ys))
+    for k in order[:20]:
+        x0, y0 = min(int(np.ceil(xs[k] * c)), W - ww), min(int(np.ceil(ys[k] * c)), H - wh)
+        gx0, gy0 = int(np.floor(x0 / c)), int(np.floor(y0 / c))
+        gx1, gy1 = int(np.ceil((x0 + ww) / c)), int(np.ceil((y0 + wh) / c))
+        if not geo["forbid"][gy0:gy1, gx0:gx1].any():
+            return x0, y0
+    return None
+
+
+def frontal_quad(size, t, pitch, yaw, focal):
+    """Corners (top-left, top-right, bottom-right, bottom-left of the document), relative to the image point the
+    camera looks at, of a document of size (width, height) pixels whose centre is at depth `focal` on the optical
+    axis (scale 1 there): turned in its plane, then its plane tilted by pitch (degrees, top side farther when > 0) and
+    yaw, and seen by a pinhole camera of that focal length. The turn is chosen so the top side makes the angle t
+    (degrees) on screen."""
+    w2, h2 = size[0] / 2, size[1] / 2
+    rect = np.array([[-w2, -h2, 0.0], [w2, -h2, 0.0], [w2, h2, 0.0], [-w2, h2, 0.0]])
+    p, y = np.radians(pitch), np.radians(yaw)
+    Rx = np.array([[1, 0, 0], [0, np.cos(p), np.sin(p)], [0, -np.sin(p), np.cos(p)]])     # pitch > 0: top (y < 0) farther
+    Ry = np.array([[np.cos(y), 0, np.sin(y)], [0, 1, 0], [-np.sin(y), 0, np.cos(y)]])
+
+    def seen(th):
+        Rz = np.array([[np.cos(th), -np.sin(th), 0], [np.sin(th), np.cos(th), 0], [0, 0, 1]])
+        X = rect @ (Rx @ Ry @ Rz).T
+        z = X[:, 2] + focal
+        return focal * X[:, :2] / z[:, None], z
+    th = 0.0
+    for _ in range(4):
+        q, _ = seen(th)
+        th += np.radians(t - top_angle(q))
+    q, z = seen(th)
+    return None if (z <= 0).any() else q
+
+
+def border_position(span, near, side, d, rng):
+    """Offset (x, y), normalised, of the top-left of the bounding box (span = its normalised size) inside the frame:
+    near the border (side 0..3 = left, right, top, bottom at distance d) or at least FAR_MARGIN from it; None if
+    it does not fit."""
+    lo = np.array([FAR_MARGIN, FAR_MARGIN])
+    hi = 1.0 - FAR_MARGIN - np.asarray(span, float)
+    if (hi < lo).any():
+        return None
+    off = np.array([rng.uniform(lo[0], hi[0]), rng.uniform(lo[1], hi[1])])
+    if near:
+        ax = 0 if side < 2 else 1
+        off[ax] = d if side % 2 == 0 else 1.0 - d - span[ax]
+        if not 0 < off[ax] <= 1.0 - span[ax]:
+            return None
+    return off
+
+
+def place_anywhere(geo, busy, d, near, band, rng, why):
+    """Pose of document d on a scene photo, pose "anywhere" (see the module docstring), or None: the corners of the
+    document on the photo (its top-left first), the window and the facts of the pose. why counts the refusals."""
+    asp = d["rect"][0] / d["rect"][1]
+    scale = geo.get("H") is not None
+    W, H, m = geo["w"], geo["h"], geo["min_side"]
+    for _ in range(POSE_TRIES):
+        f = float(rng.uniform(*band))
+        a = WINDOW_ASPECTS[int(rng.integers(len(WINDOW_ASPECTS)))]
+        area_mm2 = float(rng.uniform(*d["format"]["area"]))
+        t = tilt(rng)
+        side, dist = int(rng.integers(4)), float(rng.uniform(*NEAR_EDGE))
+        if scale:          # the window the document fills by f at a ratio r, at the scale of the reference
+            r = float(np.exp(rng.uniform(*np.log(SCALE_RATIO))))
+            wa = r * r * area_mm2 * geo["ref_scale"] / f
+        else:              # free: short side uniform between WINDOW_FILL of the largest window and the largest
+            s_max = np.sqrt(geo["max_window"] / max(a, 1 / a))
+            if s_max < m:
+                why["no window large enough"] += 1
+                return None
+            s = rng.uniform(max(m, WINDOW_FILL * s_max), s_max)
+            wa = s * s * max(a, 1 / a)
+        ww = int(round(np.sqrt(wa * a))); wh = int(round(ww / a))
+        if min(ww, wh) < m:
+            why["window below the smallest side"] += 1
+            continue
+        if ww * wh > geo["max_window"] or ww > W or wh > H:
+            why["window larger than the free photo"] += 1
+            continue
+        xy = free_window(geo, ww, wh, rng)
+        if xy is None:
+            why["no free window of that size"] += 1
+            continue
+        x0, y0 = xy
+        A_target = f * ww * wh
+        info = {}
+        if scale:
+            def lay(c):
+                """The document centred at image point c, sized to cover A_target there: (q, local scale) or None."""
+                X = geo["Hinv"] @ [c[0], c[1], 1.0]
+                if X[2] == 0:
+                    return None
+                P = X[:2] / X[2]
+                loc = local_scale(geo["H"], P)
+                k = np.sqrt(A_target / (area_mm2 * loc))
+                qq = lay_on_plane(geo, P, (np.sqrt(area_mm2 * asp) * k, np.sqrt(area_mm2 / asp) * k), t)
+                return None if qq is None else (qq, loc)
+            # laid at the centre of the window for its shape there, then moved where the border rule wants it
+            c = np.array([x0 + ww / 2, y0 + wh / 2])
+            laid = lay(c)
+            if laid is not None:
+                qn = (laid[0] - [x0, y0]) / [ww, wh]
+                off = border_position(qn.max(0) - qn.min(0), near, side, dist, rng)
+                laid = None if off is None else lay(c + (off - qn.min(0)) * [ww, wh])
+            if laid is None or cv2.contourArea(cv2.convexHull(laid[0].astype(np.float32))) < 0.999 * polygon_area(laid[0]):
+                why["behind the camera or off the window"] += 1
+                continue
+            q, local = laid
+            plane = local / geo["ref_scale"]
+            if not SCALE_RANGE[0] <= plane <= SCALE_RANGE[1]:
+                why["plane scale out of range"] += 1
+                continue
+            ratio = float(np.sqrt(polygon_area(q) / (area_mm2 * local)))
+            if not SCALE_RATIO[0] <= ratio <= SCALE_RATIO[1]:
+                why["scale ratio out of range"] += 1
+                continue
+            info.update(ref_area_mm2=round(geo["ref_area"], 1), plane_scale=round(plane, 4), scale_ratio=round(ratio, 4),
+                        ref_px_per_mm=round(float(np.sqrt(geo["ref_scale"])), 4), perspective="plane")
+        else:
+            pitch = float(rng.uniform(0, MAX_PITCH)) if rng.uniform() < 0.75 else -float(rng.uniform(0, MAX_PITCH / 3))
+            yaw = float(rng.uniform(-MAX_YAW, MAX_YAW))
+            side_px = np.sqrt(A_target)
+            q0 = frontal_quad((side_px * np.sqrt(asp), side_px / np.sqrt(asp)), t, pitch, yaw, float(np.hypot(ww, wh)))
+            if q0 is None:
+                why["behind the camera or off the window"] += 1
+                continue
+            q0 = q0 * np.sqrt(A_target / polygon_area(q0))
+            span = (q0.max(0) - q0.min(0)) / [ww, wh]
+            off = border_position(span, near, side, dist, rng)
+            if off is None:
+                why["behind the camera or off the window"] += 1
+                continue
+            q = q0 - q0.min(0) + [x0, y0] + off * [ww, wh]
+            info.update(ref_area_mm2=None, plane_scale=None, scale_ratio=None, ref_px_per_mm=None,
+                        perspective=dict(pitch=round(pitch, 3), yaw=round(yaw, 3)))
+        A = polygon_area(q)
+        qn = (q - [x0, y0]) / [ww, wh]
+        share = A / (ww * wh)
+        border = float(min(qn[:, 0].min(), qn[:, 1].min(), 1 - qn[:, 0].max(), 1 - qn[:, 1].max()))
+        if not band[0] <= share <= band[1]:
+            why["area off its band"] += 1
+            continue
+        if not (NEAR_EDGE[0] <= border <= NEAR_EDGE[1] if near else border >= FAR_MARGIN):
+            why["border rule"] += 1
+            continue
+        label = canonical(qn)
+        margin = first_corner_margin(label)
+        if margin < MIN_FIRST_CORNER_MARGIN or abs(top_angle(q)) > MAX_TILT:
+            why["corner order margin"] += 1
+            continue
+        cells_q = footprint_cells(q, geo, FOOT_MARGIN * np.sqrt(A))
+        if cells_q is None or geo["forbid"][cells_q].any():
+            why["its margin reaches the scene's document"] += 1  # the margin can leave the window, which holds none
+            continue
+        why["accepted"] += 1
+        s = np.sort(label.sum(1))
+        info.update(area=round(share, 5), near_edge=bool(near), border=round(border, 5), tilt=round(top_angle(q), 3),
+                    first_corner_margin=round(margin, 3), xy_margin=round(float(s[1] - s[0]), 5), doc_area_mm2=round(area_mm2, 1),
+                    busy_share=round(float(busy[cells_q].mean()), 4), px_per_mm=round(float(np.sqrt(A / area_mm2)), 4))
+        return q, (x0, y0, ww, wh), info
     return None
 
 
@@ -680,25 +925,50 @@ class SceneDraw:
 
 def main(argv):
     args = list(argv)
-    n_empty, uses = None, SCENE_USES
+    n_empty, uses, pose, part = None, SCENE_USES, "physical", None
     if "--empty" in args:
         i = args.index("--empty"); n_empty = int(args[i + 1]); del args[i:i + 2]
     if "--scene_uses" in args:
         i = args.index("--scene_uses"); uses = int(args[i + 1]); del args[i:i + 2]
+    if "--pose" in args:
+        i = args.index("--pose"); pose = args[i + 1]; del args[i:i + 2]
+    if "--part" in args:
+        i = args.index("--part"); part = tuple(int(v) for v in args[i + 1].split("/")); del args[i:i + 2]
+    if pose not in ("physical", "anywhere") or part is not None and (pose != "anywhere" or not 0 <= part[0] < part[1]):
+        sys.exit(__doc__)
+    anywhere = pose == "anywhere"
+    k_part, n_parts = part or (0, 1)
     work, ckpt, out_dir = args[:3]
     n_images = int(args[3]) if len(args) > 3 else 50
     rng = np.random.default_rng(int(args[4]) if len(args) > 4 else 20261210)
     n_empty = int(round(EMPTY_SHARE * n_images)) if n_empty is None else n_empty
 
     scenes = json.load(open(os.path.join(work, "sources.json")))["scenes"]
-    geos = [scene_geometry(sc) for sc in scenes]
+    if anywhere:
+        scenes = [sc for sc in scenes if zlib.crc32(sc["photo"].encode()) % n_parts == k_part]
+    geos = [scene_geometry(sc, MIN_SIDE_ANYWHERE if anywhere else MIN_WINDOW_SIDE) for sc in scenes]
     for sc in scenes:
         sc["paper"] = np.array(sc["paper_rgb"][::-1], float) if sc.get("paper_rgb") else np.array([200.0, 200.0, 200.0])
     with_ref = [i for i, sc in enumerate(scenes) if sc.get("ref")]
     print(f"scenes: {len(scenes)} photos, {len(with_ref)} with a scale reference, {len({sc['source'] for sc in scenes})} sources", flush=True)
-    docs, report = load_documents(work, ckpt)
-    if not docs:
-        sys.exit("no document accepted")
+    if anywhere:
+        # physical documents found on small copies of all of them, then only those of this part rectified for pasting
+        small_docs, report = load_documents(work, ckpt, GROUP_DOC_SIDE)
+        if not small_docs:
+            sys.exit("no document accepted")
+        entries = {e["file"]: e for e in json.load(open(os.path.join(work, "sources.json")))["docs"]}
+        docs, groups = [], []
+        for j, g in enumerate(same_document_groups(small_docs)):
+            if j % n_parts == k_part:
+                groups.append(list(range(len(docs), len(docs) + len(g))))
+                docs += [rectified_document(work, ckpt, entries[small_docs[i]["file"]], ANYWHERE_DOC_SIDE)[0] for i in g]
+        del small_docs
+        if not docs:
+            sys.exit("no physical document in this part")
+    else:
+        docs, report = load_documents(work, ckpt)
+        if not docs:
+            sys.exit("no document accepted")
     for sub in ("images", "preview"):
         os.makedirs(os.path.join(out_dir, sub), exist_ok=True)
     json.dump(report, open(os.path.join(out_dir, "documents.json"), "w"), indent=0)
@@ -706,13 +976,18 @@ def main(argv):
     def fits(d, i):
         """Document d can cover at most MAX_AREA of some window of scene photo i, at its physical size."""
         return np.mean(d["format"]["area"]) * geos[i]["ref_scale"] * geos[i]["min_scale"] / max(geos[i]["max_window"], 1.0) <= MAX_AREA
-    small = [d for d in docs if any(fits(d, i) for i in with_ref)]
-    print(f"documents too large for every scene at their physical size: {len(docs) - len(small)} "
-          f"{dict(collections.Counter(d['format']['name'] for d in docs if d not in small))}", flush=True)
-    docs = small
-    if not docs:
-        sys.exit("no document fits a scene")
-    groups = same_document_groups(docs)
+
+    def fits_anywhere(d, i):
+        """Scene photo i has a window for a small document, and with a scale one where d can be small enough."""
+        return geos[i]["max_window"] > 0 and (geos[i].get("H") is None or small_fits(geos[i], d["format"]["area"][0]))
+    if not anywhere:
+        small = [d for d in docs if any(fits(d, i) for i in with_ref)]
+        print(f"documents too large for every scene at their physical size: {len(docs) - len(small)} "
+              f"{dict(collections.Counter(d['format']['name'] for d in docs if d not in small))}", flush=True)
+        docs = small
+        if not docs:
+            sys.exit("no document fits a scene")
+        groups = same_document_groups(docs)
     for g in groups:
         for i in g:
             docs[i]["group"] = docs[g[0]]["file"]
@@ -726,15 +1001,21 @@ def main(argv):
         k = queue.pop(0); turn[k] += 1
         return docs[groups[k][(turn[k] - 1) % len(groups[k])]]
 
-    draw = SceneDraw(scenes, uses, int(np.ceil(SOURCE_SHARE * n_images)), rng)
+    share = ANYWHERE_SHARE if anywhere else SOURCE_SHARE
+    draw = SceneDraw(scenes, uses, int(np.ceil(share * n_images)), rng)
+    doc_cap, doc_used = int(np.ceil(ANYWHERE_SHARE * n_images)), collections.Counter()
     labels, missed, why = [], collections.Counter(), collections.Counter()
     # a scene photo that held no document of a format in DEAD_AFTER tries has no room for that format
     fails, works = collections.Counter(), collections.defaultdict(bool)
     kinds = plan(n_images - n_empty, n_empty, rng)
+    if anywhere:     # the area band of each document: SMALL_LOW_SHARE of them in the first
+        n_doc = sum(k == "doc" for k, _ in kinds)
+        bands = iter(rng.permutation([0] * int(round(SMALL_LOW_SHARE * n_doc)) + [1] * (n_doc - int(round(SMALL_LOW_SHARE * n_doc)))))
     exhausted, no_room = set(), set()      # kinds of image no scene can give any more; photos with no room for an empty window
     for kind, near in kinds:
-        name = f"syn_{len(labels):06d}.jpg"
+        name = f"syn_{k_part * PART_STRIDE + len(labels):06d}.jpg"
         d = sc = None
+        band = int(next(bands)) if anywhere and kind == "doc" else None
         if kind in exhausted:
             missed[f"{kind}: no scene left"] += 1
             continue
@@ -742,17 +1023,28 @@ def main(argv):
             for _ in range(len(groups)):                 # a document that fits no scene left gives its turn to the next
                 d = next_document()
                 fmt = d["format"]["name"]
-                pool = [i for i in with_ref if scenes[i]["photo"] not in d["group_files"] and fits(d, i)
-                        and (works[(i, fmt)] or fails[(i, fmt)] < DEAD_AFTER)]
-                tried, placed = set(), None
-                while placed is None:
+                placed = None
+                if anywhere and doc_used[d["source"]] >= doc_cap:
+                    missed["document source at its cap"] += 1
+                    continue
+                if anywhere:
+                    pool = [i for i in range(len(scenes)) if scenes[i]["photo"] not in d["group_files"] and fits_anywhere(d, i)
+                            and (works[(i, fmt)] or fails[(i, fmt)] < DEAD_AFTER)]
+                else:
+                    pool = [i for i in with_ref if scenes[i]["photo"] not in d["group_files"] and fits(d, i)
+                            and (works[(i, fmt)] or fails[(i, fmt)] < DEAD_AFTER)]
+                tried = set()
+                while placed is None and not (anywhere and len(tried) >= SCENES_PER_DOCUMENT):
                     i = draw.pick(pool, tried)
                     if i is None:
                         break
                     tried.add(i)
                     geo = geos[i]
                     img, busy, surface = scene_maps(work, scenes[i]["file"], geo["gw"], geo["gh"], geo["forbid"].tobytes())
-                    placed = place_document(geo, busy, surface, d, near, rng, why)
+                    if anywhere:
+                        placed = place_anywhere(geo, busy, d, near, SMALL_BANDS[band], rng, why)
+                    else:
+                        placed = place_document(geo, busy, surface, d, near, rng, why)
                     if placed is None:
                         fails[(i, fmt)] += 1
                     else:
@@ -764,6 +1056,7 @@ def main(argv):
                 print(f"{name}: no scene left for any document; the run goes on with the images with no document", flush=True)
                 exhausted.add(kind); missed[f"{kind}: no scene left"] += 1
                 continue
+            doc_used[d["source"]] += 1
             sc = scenes[i]
             q, win, info = placed
             out, fx, fy = cut_window(img, win)
@@ -801,7 +1094,7 @@ def main(argv):
         if len(labels) % 500 == 499:
             print(f"{len(labels) + 1} images", flush=True)
         labels.append(dict(file=name, corners=None if label is None else [round(float(v), 6) for v in label.ravel()],
-                           width=w, height=h, jpeg_quality=quality, **info,
+                           width=w, height=h, jpeg_quality=quality, pose_mode=pose, scene_scale=bool(sc.get("ref")), **info,
                            scene=sc["photo"], scene_file=sc["file"], scene_source=sc["source"], window=[int(v) for v in win],
                            scene_size=[sc["width"], sc["height"]], scene_ref=None if not sc.get("ref") else sc["ref"]["name"],
                            document=None if d is None else d["file"], document_source=None if d is None else d["source"],
@@ -811,12 +1104,14 @@ def main(argv):
     json.dump(labels, open(os.path.join(out_dir, "labels.json"), "w"), indent=0)
     docs_out = [l for l in labels if l["corners"]]
     areas = np.array([l["area"] for l in docs_out]) if docs_out else np.array([0.0])
+    how = ("il documento incollato ha la dimensione che il suo formato ha in quella foto" if not anywhere else
+           "il documento incollato copre dal 2 al 10% del fotogramma, ovunque nella finestra")
     with open(os.path.join(out_dir, "index.html"), "w", encoding="utf-8") as fh:
         fh.write("<!DOCTYPE html><html lang='it'><meta charset='utf-8'><title>Campione sintetico</title><style>body{font:15px -apple-system,sans-serif;background:#111;color:#eee;margin:20px}"
                  ".g{display:grid;grid-template-columns:repeat(auto-fill,minmax(560px,1fr));gap:16px}.c{background:#1c1c1c;border-radius:6px;padding:8px}.p{display:grid;grid-template-columns:1fr 1fr;gap:6px}"
                  "img{width:100%;border-radius:4px}small{color:#aaa}</style>"
                  f"<h2>{len(labels)} immagini sintetiche (qui le prime {min(60, len(labels))})</h2><p>A sinistra l'immagine come entrerebbe nel training, a destra la stessa con l'etichetta in verde. "
-                 "Lo sfondo è una finestra non ritoccata di una foto reale che non contiene il suo documento; il documento incollato ha la dimensione che il suo formato ha in quella foto. "
+                 f"Lo sfondo è una finestra non ritoccata di una foto reale che non contiene il suo documento; {how}. "
                  f"Area del documento incollato: da {areas.min() * 100:.1f}% a {areas.max() * 100:.1f}% del fotogramma (mediana {np.median(areas) * 100:.1f}%).</p><div class='g'>"
                  + "".join(f"<div class='c'><div class='p'><a href='images/{l['file']}'><img loading='lazy' src='images/{l['file']}'></a>"
                            f"<a href='preview/{l['file']}'><img loading='lazy' src='preview/{l['file']}'></a></div><small>{l['file']} · scena {html.escape(l['scene_source'])} · "
@@ -828,8 +1123,9 @@ def main(argv):
           f"{len(set(l['scene'] for l in labels))} scene photos, {len(set(l['scene_source'] for l in labels))} scene sources, "
           f"{len(set(l['document'] for l in docs_out))} document photos, {len(set(l['document_group'] for l in docs_out))} physical documents; "
           f"missed: {dict(missed)}")
+    if anywhere and docs_out:
+        print(f"with a scale: {sum(l['scene_scale'] for l in docs_out)} images; area < 5%: {int((areas < 0.05).sum())}, 5-10%: {int((areas >= 0.05).sum())}")
     print(f"candidate poses: {sum(why.values())}, refused because: {dict(why.most_common())}")
-
 
 if __name__ == "__main__":
     main(sys.argv[1:])
