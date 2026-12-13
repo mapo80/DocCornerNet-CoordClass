@@ -898,7 +898,8 @@ def tf_photometric_batch01(images01):
 
 def tf_augment_batch(images, coords, has_doc, img_size=224, is_outlier=None, image_norm: str = "imagenet",
                      rotation_range: float = 0.0, perspective_intensity: float = 0.0,
-                     fast_perspective: bool = False, photometric: bool = True, composed_geometry: bool = False):
+                     fast_perspective: bool = False, photometric: bool = True, composed_geometry: bool = False,
+                     corner_order: bool = False):
     """
     Apply augmentation to a batch using TensorFlow ops (runs on GPU).
 
@@ -920,11 +921,18 @@ def tf_augment_batch(images, coords, has_doc, img_size=224, is_outlier=None, ima
         composed_geometry: rotation, perspective and flip as one transform that keeps the document corners in
             the frame, labels in the corner order convention (tf_geometry_composed), instead of three warps that
             clip the labels
+        corner_order: the geometry of the recipe (not composed_geometry, which orders the corners already), then
+            as the last step the corners of every document back in the label convention: the same images and the
+            same points, only the order changes. The flip's fixed permutation reverses the order it mirrors, so a
+            clockwise label stays clockwise and a cyclic shift to argmin(x + y) is enough (canonical_corner_order).
+            Used by train_fast.py --fix_corner_order (D23), a temporary option
 
     Returns:
         augmented_images: [B, H, W, 3] float32
         augmented_coords: [B, 8] float32
     """
+    if corner_order and composed_geometry:
+        raise ValueError("corner_order is part of composed_geometry already")
     batch_size = tf.shape(images)[0]
 
     norm_mode = (image_norm or "imagenet").lower().strip()
@@ -993,6 +1001,10 @@ def tf_augment_batch(images, coords, has_doc, img_size=224, is_outlier=None, ima
     # Clip values
     images = tf.clip_by_value(images, clip_min, clip_max)
     coords = tf.clip_by_value(coords, 0.0, 1.0)
+
+    if corner_order:
+        ordered = tf.reshape(canonical_corner_order(tf.reshape(coords, [-1, 4, 2]))[0], [-1, 8])
+        coords = tf.where(tf.reshape(has_doc, [-1, 1]) > 0.5, ordered, coords)
 
     return images, coords
 

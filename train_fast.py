@@ -31,9 +31,10 @@ of the data it trained on (test_train_record.py).
 val (validation) and val_synth of the dataset (the split lists of splits/, e.g. splits/v2_1), instead of the
 split folders; --extra_data adds the subfolders of another folder (synthetic splits kept apart from the dataset).
 
---fix_photometry, --fix_edge_target, --fix_resize, --fix_geometry: temporary options, one correction of "gradino 1"
-each, off by default (train_recipe.sh: FIX_* variables; test_recipe_fixes.py). --small_doc_repeat K, temporary too:
-the small real documents K times per training epoch (train_recipe.sh: SMALL_DOC_REPEAT).
+--fix_photometry, --fix_edge_target, --fix_resize, --fix_geometry, --fix_corner_order: temporary options, one
+correction of "gradino 1" each, off by default (train_recipe.sh: FIX_* variables; test_recipe_fixes.py).
+--small_doc_repeat K, temporary too: the small real documents K times per training epoch (train_recipe.sh:
+SMALL_DOC_REPEAT).
 
 Extra options: --log_every, --cache_dir, --seed, --train_list, --val_list, --extra_data, and two whose best value
 depends on the GPU
@@ -626,6 +627,7 @@ class FastLoop:
                 rotation_range=args.rotation_range, perspective_intensity=args.perspective_intensity,
                 fast_perspective=True, photometric=not before,
                 composed_geometry=getattr(args, "fix_geometry", False),           # --fix_geometry
+                corner_order=getattr(args, "fix_corner_order", False),            # --fix_corner_order
             )
         if args.mixup_alpha > 0:
             images, coords, has_doc = self.trainer.apply_mixup(images, coords, has_doc)
@@ -851,6 +853,12 @@ def build_fast_parser():
                              "or not applied, and the corners come out clockwise from argmin(x+y). Otherwise two warps "
                              "that clip the corners to the frame (about 13%% of the documents per epoch) and keep their "
                              "order whatever the rotation did." + temporary)
+    parser.add_argument("--fix_corner_order", action="store_true",
+                        help="D23: the augmentation of the recipe unchanged (two warps, corners clipped to the frame, the "
+                             "flip with its fixed permutation, the same images), then the corners of every document back "
+                             "in the order convention, clockwise from argmin(x+y): nothing else of --fix_geometry, which "
+                             "contains it (the two are refused together). Otherwise the rotation, the perspective and the "
+                             "flip can leave another corner first." + temporary)
     parser.add_argument("--small_doc_repeat", type=int, default=1,
                         help="K: in every training epoch the real photos of a document under 10%% of the frame appear K "
                              "times and those between 10%% and 20%% round(sqrt(K)) times, each copy augmented on its own; "
@@ -869,6 +877,8 @@ def main():
         parser.error("use train_ultra.py --download_hf to download the dataset")
     if (args.data_root is None) == (args.hf_dataset is None):
         parser.error("Specify exactly one of --data_root and --hf_dataset")
+    if args.fix_corner_order and args.fix_geometry:
+        parser.error("--fix_corner_order with --fix_geometry: --fix_geometry puts the corners in the order convention already")
     local_dataset = bool(args.hf_dataset and Path(args.hf_dataset).is_dir())
     if args.val_resize != "linear" and not local_dataset:
         parser.error("--val_resize nearest needs --hf_dataset with a local dataset folder")
@@ -998,7 +1008,8 @@ def main():
           f"{loop_group(args)} batches per graph call, step {'compiled with XLA' if args.jit else 'not compiled'}", flush=True)
     print(f"augment={args.augment} rotation={args.rotation_range} perspective={args.perspective_intensity} "
           f"mixup={args.mixup_alpha} ema={args.ema_decay} hard_mining={args.hard_mining} lr_schedule={args.lr_schedule}", flush=True)
-    fixes = [k for k in ("fix_photometry", "fix_edge_target", "fix_resize", "fix_geometry") if getattr(args, k)]
+    fixes = [k for k in ("fix_photometry", "fix_edge_target", "fix_resize", "fix_geometry", "fix_corner_order")
+             if getattr(args, k)]
     print(f"gradino-1 options: {' '.join('--' + k for k in fixes) or 'none'}; use_gau={args.use_gau}; "
           f"small_doc_repeat={args.small_doc_repeat}", flush=True)
     print("The first steps of epoch 1 include the graph compilation.", flush=True)

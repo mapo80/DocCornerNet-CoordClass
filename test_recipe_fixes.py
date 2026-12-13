@@ -142,6 +142,7 @@ RECIPE_VARIABLES = {
     "FIX_NO_GAU": ([], ["--use_gau"]),
     "FIX_RESIZE": (["--fix_resize"], ["--val_resize", "nearest"]),
     "FIX_GEOMETRY": (["--fix_geometry"], []),
+    "FIX_CORNER_ORDER": (["--fix_corner_order"], []),
 }
 
 
@@ -195,8 +196,24 @@ def test_recipe_variables():
         except Exception:
             refused.append(bad)
     assert refused == ["0", "x", "-2"], f"SMALL_DOC_REPEAT accepted {sorted({'0', 'x', '-2'} - set(refused))}"
+    # FIX_CORNER_ORDER=1 with FIX_GEOMETRY=1: train_fast.py refuses the pair (the second reorders the corners already)
+    import contextlib
+    import io
+    both = recipe_command({"FIX_GEOMETRY": "1", "FIX_CORNER_ORDER": "1"})
+    saved, sys.argv, err = sys.argv, ["train_fast.py", *both], io.StringIO()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            F.main()
+        code = None
+    except SystemExit as exc:
+        code = exc.code
+    finally:
+        sys.argv = saved
+    assert code == 2 and "--fix_corner_order" in err.getvalue() and "--fix_geometry" in err.getvalue(), \
+        f"FIX_GEOMETRY=1 FIX_CORNER_ORDER=1: train_fast.py exit {code}, {err.getvalue().strip()[-300:]!r}"
     return (f"{len(base)} arguments in the plain recipe; " + ", ".join(f"{v}=1 -> +{a} -{r}" for v, (a, r) in RECIPE_VARIABLES.items())
-            + "; SMALL_DOC_REPEAT=4 -> +['--small_doc_repeat', '4'], =1 nothing, 0/x/-2 refused")
+            + "; SMALL_DOC_REPEAT=4 -> +['--small_doc_repeat', '4'], =1 nothing, 0/x/-2 refused; "
+            + f"FIX_GEOMETRY=1 with FIX_CORNER_ORDER=1 refused by train_fast.py: {err.getvalue().strip().splitlines()[-1]}")
 
 
 def test_d5_loss_on_exported_path():
@@ -335,14 +352,17 @@ def convention_and_margin(quads):
     return first & np.all(cross > 0, 1), np.minimum(*margins)
 
 
+def rect(cx, cy, w, h, deg):
+    """[4, 2] corners of a w x h rectangle centred on (cx, cy), turned by `deg`, in the convention."""
+    a = np.radians(deg)
+    r = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+    q = np.array([[-w, -h], [w, -h], [w, h], [-w, h]]) / 2 @ r.T + [cx, cy]
+    return np.roll(q, -int(np.argmin(q.sum(1))), 0)
+
+
 def document_labels(rng):
     """Labels in the convention: documents filling the photo (corners 0.5-4% from its border, tilted up to 3 deg),
     and tilted documents (20-35 or 55-70 deg: margin of the first corner 10-25 deg, a +-10 deg rotation can change it)."""
-    def rect(cx, cy, w, h, deg):
-        a = np.radians(deg)
-        r = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
-        q = np.array([[-w, -h], [w, -h], [w, h], [-w, h]]) / 2 @ r.T + [cx, cy]
-        return np.roll(q, -int(np.argmin(q.sum(1))), 0)
     big = [rect(0.5, 0.5, 1 - 2 * rng.uniform(0.005, 0.04), 1 - 2 * rng.uniform(0.005, 0.04), rng.uniform(-3, 3)) for _ in range(512)]
     big = [np.clip(q, 0.001, 0.999) for q in big]
     tilted = [rect(rng.uniform(0.4, 0.6), rng.uniform(0.4, 0.6), 0.35, 0.25, rng.choice([1, -1]) * rng.uniform(20, 35) + rng.choice([0, 90]))
@@ -414,6 +434,54 @@ def test_d1_d18_one_geometry():
     assert new_err.max() < 0.05, f"corner against its spot after the composed transform: max {new_err.max():.3f} px (recipe {old_err.max():.3f})"
     return (f"labels, recipe -> --fix_geometry: {summary}; corner against its spot, px at 224: recipe mean {old_err.mean():.3f} "
             f"max {old_err.max():.3f}, composed mean {new_err.mean():.4f} max {new_err.max():.4f}")
+
+
+def test_d23_corner_order():
+    """
+    --fix_corner_order: the augmentation of the recipe as it is (two warps, corners clipped to the frame, the flip
+    with its fixed permutation), then the corners of every document back in the convention, clockwise from
+    argmin(x+y). Same seed: the images are the recipe's bit for bit, each document has the recipe's four points
+    (only their order changes), the samples without a document are untouched, the clipped corners stay on the
+    border (nothing of --fix_geometry). The recipe's own output is already clockwise (the flip's permutation
+    reverses the order it mirrors): only the first corner is out of the convention.
+    """
+    rng = np.random.default_rng(3)
+    quads, n_big = document_labels(rng)                                        # filling the photo (clipped), tilted 20-35 deg
+    # tilted 30-60 deg and seen in perspective (corners moved by up to 0.05): the rotation or the flip moves the first
+    steep = np.array([rect(rng.uniform(0.35, 0.65), rng.uniform(0.35, 0.65), rng.uniform(0.25, 0.4), rng.uniform(0.25, 0.4),
+                           rng.choice([1, -1]) * rng.uniform(30, 60)) + rng.uniform(-0.05, 0.05, (4, 2)) for _ in range(512)])
+    steep = np.array([np.roll(q, -int(np.argmin(q.sum(1))), 0) for q in steep], np.float32)
+    steep = steep[convention_and_margin(steep.astype(np.float64))[0]]
+    docs = np.concatenate([quads, steep]).reshape(-1, 8)
+    empty = np.concatenate([np.zeros((32, 8)), rng.uniform(0, 1, (32, 8))]).astype(np.float32)  # zeros, and any values
+    coords = np.concatenate([docs, empty])
+    has_doc = np.concatenate([np.ones(len(docs)), np.zeros(len(empty))]).astype(np.float32)
+    images = rng.integers(0, 256, (len(coords), 32, 32, 3), dtype=np.uint8)
+    d = has_doc > 0.5
+
+    def measure(fix):
+        img, out, _ = prepare(recipe_args(fix_corner_order=fix), images, coords, has_doc, seed=1)
+        q = out[d].reshape(-1, 4, 2).astype(np.float64)
+        ok, _ = convention_and_margin(q)
+        nxt, after = np.roll(q, -1, 1), np.roll(q, -2, 1)
+        cross = (nxt[..., 0] - q[..., 0]) * (after[..., 1] - nxt[..., 1]) - (nxt[..., 1] - q[..., 1]) * (after[..., 0] - nxt[..., 0])
+        return img, out, {"out_of_convention": int((~ok).sum()), "not_clockwise": int((~np.all(cross > 0, 1)).sum()),
+                          "on_border": int(np.any((q == 0) | (q == 1), (1, 2)).sum())}
+
+    base_img, base, b = measure(False)
+    fixed_img, fixed, f = measure(True)
+    points = lambda c: np.sort(c.reshape(-1, 4, 2).view([("x", np.float32), ("y", np.float32)])[..., 0], axis=1)
+    same_points = bool(np.array_equal(points(base[d]), points(fixed[d])))
+    same_images = bool(np.array_equal(base_img, fixed_img))
+    same_empty = bool(np.array_equal(fixed[~d], base[~d]) and np.array_equal(fixed[~d], coords[~d]))
+    summary = (f"{int(d.sum())} documents, {int((~d).sum())} without: out of convention {b['out_of_convention']} -> "
+               f"{f['out_of_convention']}, not clockwise {b['not_clockwise']} -> {f['not_clockwise']}, a corner on the "
+               f"border {b['on_border']} -> {f['on_border']}; same points {same_points}, same images {same_images}, "
+               f"samples without a document untouched {same_empty}")
+    assert b["out_of_convention"] > 0 and b["not_clockwise"] == 0 and b["on_border"] > 0, f"recipe: {summary}"
+    assert f["out_of_convention"] == 0 and f["on_border"] > 0 and same_points and same_images and same_empty, \
+        f"recipe -> --fix_corner_order: {summary}"
+    return summary
 
 
 def centred_square(area):
@@ -579,7 +647,8 @@ def test_small_doc_repeat_generated():
 
 
 TESTS = {"d13": test_d13_photometry_before_normalization, "d2": test_d2_edge_target, "d5": test_d5_loss_on_exported_path,
-         "d3": test_d3_one_resize, "d1": test_d1_d18_one_geometry, "recipe": test_recipe_variables, "small": test_small_doc_repeat,
+         "d3": test_d3_one_resize, "d1": test_d1_d18_one_geometry, "d23": test_d23_corner_order,
+         "recipe": test_recipe_variables, "small": test_small_doc_repeat,
          "small_gen": test_small_doc_repeat_generated}
 
 if __name__ == "__main__":
