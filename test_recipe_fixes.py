@@ -3,7 +3,8 @@ The corrections of "gradino 1" (geometry and conventions), one temporary option 
 of train_recipe.sh each, written before the code that does them (red on the code before, green after). Each test
 measures the defect on the recipe as it is and checks that the option removes it; the options are set on the
 parsed arguments, so on code that does not know an option the test runs the old behaviour and fails with its
-numbers. CPU, generated data, about half a minute.
+numbers. The same for --small_doc_repeat and --presence_mining (D24, PRESENCE_MINING). CPU, generated data, about a
+minute.
 
     python test_recipe_fixes.py            # every test
     python test_recipe_fixes.py d13 d2     # only those
@@ -143,6 +144,7 @@ RECIPE_VARIABLES = {
     "FIX_RESIZE": (["--fix_resize"], ["--val_resize", "nearest"]),
     "FIX_GEOMETRY": (["--fix_geometry"], []),
     "FIX_CORNER_ORDER": (["--fix_corner_order"], []),
+    "PRESENCE_MINING": (["--presence_mining"], []),
 }
 
 
@@ -158,7 +160,7 @@ def recipe_command(env):
         f.write('#!/bin/sh\nshift 2\nfor a in "$@"; do printf "%s\\n" "$a"; done > "$ARGS_OUT"\n')
     os.chmod(fake, 0o755)
     out = os.path.join(tmp, "args.txt")
-    env = {**{k: v for k, v in os.environ.items() if not k.startswith("FIX_") and k != "SMALL_DOC_REPEAT"}, **env,
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("FIX_") and k not in ("SMALL_DOC_REPEAT", "PRESENCE_MINING")}, **env,
            "PATH": f"{tmp}:{os.environ['PATH']}", "ARGS_OUT": out, "SPLITS": "original"}
     subprocess.run(["bash", os.path.join(HERE, "train_recipe.sh"), os.path.join(tmp, "ds"), os.path.join(tmp, "out"),
                     "name"], env=env, check=True, capture_output=True)
@@ -168,12 +170,12 @@ def recipe_command(env):
 
 def test_recipe_variables():
     """
-    train_recipe.sh: each FIX_ variable =1 changes the command line of train_fast.py by its option alone, and the
-    result is accepted by train_fast.py; with no variable (or =0) the command is the recipe as it was, with no
-    option of gradino 1. SMALL_DOC_REPEAT=K adds --small_doc_repeat K, =1 nothing.
+    train_recipe.sh: each FIX_ variable and PRESENCE_MINING =1 changes the command line of train_fast.py by its option
+    alone, and the result is accepted by train_fast.py; with no variable (or =0) the command is the recipe as it was,
+    with no temporary option. SMALL_DOC_REPEAT=K adds --small_doc_repeat K, =1 nothing.
     """
     base = recipe_command({})
-    assert not [a for a in base if a.startswith("--fix_")], f"options of gradino 1 in the plain recipe: {base}"
+    assert not [a for a in base if a.startswith("--fix_") or a == "--presence_mining"], f"temporary options in the plain recipe: {base}"
     assert recipe_command({k: "0" for k in RECIPE_VARIABLES}) == base, "a variable set to 0 changed the command"
     parser = F.build_fast_parser()
     for var, (added, removed) in RECIPE_VARIABLES.items():
@@ -242,9 +244,10 @@ def test_d5_loss_on_exported_path():
             f"FIX_NO_GAU=1 {fixed:.6f} ({fixed_params:,} weights)")
 
 
-def write_images(folder, prefix, sizes, seed, quads=None, names=None):
+def write_images(folder, prefix, sizes, seed, quads=None, names=None, empty=()):
     """One parquet shard of photos of the given sizes (fine stripes and noise: every resize leaves its mark), each with a
-    document (corners `quads[i]`, 8 values in [0,1], or a fixed one; file names `names`, or <prefix>_<i>)."""
+    document (corners `quads[i]`, 8 values in [0,1], or a fixed one; file names `names`, or <prefix>_<i>), except the
+    rows of the indices `empty`, scenes without a document."""
     import io
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -260,7 +263,7 @@ def write_images(folder, prefix, sizes, seed, quads=None, names=None):
         Image.fromarray(rgb).save(buffer, "JPEG", quality=92)
         rows["image"].append({"bytes": buffer.getvalue(), "path": None})
         rows["filename"].append(names[i] if names else f"{prefix}_{i:06d}.jpg")
-        rows["is_negative"].append(False)
+        rows["is_negative"].append(i in empty)
         for c, v in zip(corners, (0.2, 0.2, 0.8, 0.2, 0.8, 0.8, 0.2, 0.8) if quads is None else quads[i]):
             rows[c].append(v)
     folder.mkdir(parents=True, exist_ok=True)
@@ -646,10 +649,220 @@ def test_small_doc_repeat_generated():
     return f"{len(want)} listed rows, {epoch} samples per epoch, record {recorded}; row by row as wanted"
 
 
+# --presence_mining: name, has a document, corners wrong by 0.25 of the frame (23 px at 64), presence logit at the first
+# observation and after it.
+PRESENCE_SAMPLES = (
+    ("empty taken for doc", 0, False, 4.0, 4.0),
+    ("doc, presence near 0", 1, False, -4.0, -4.0),
+    ("doc, wrong corners", 1, True, 6.0, 6.0),
+    ("doc, easy", 1, False, 6.0, 6.0),
+    ("empty, easy", 0, False, -6.0, -6.0),
+    ("doc turning easy", 1, False, -4.0, 6.0),
+)
+
+
+class TableModel:
+    """A stand-in for the model: the outputs of training sample i are rows of tables the test sets (the input image of a
+    sample is its index), SimCC logits peaked on the corners of the table."""
+
+    def __init__(self, coords, logits, bins):
+        self.coords = tf.Variable(coords, dtype=tf.float32, trainable=False)
+        self.logits = tf.Variable(logits, dtype=tf.float32, trainable=False)
+        self.bins = bins
+        self.unused = tf.keras.Variable(0.0)                       # one weight for the optimizer, gradient 0
+        self.trainable_variables = self.trainable_weights = [self.unused]
+
+    def __call__(self, images, training):
+        i = tf.cast(images[:, 0], tf.int32)
+        coords = tf.gather(self.coords, i)
+        xy = tf.reshape(coords, [-1, 4, 2]) * (self.bins - 1)
+        peak = lambda c: -0.5 * tf.square((tf.range(self.bins, dtype=tf.float32) - c[..., None]) / 2.0)
+        return {"simcc_x": peak(xy[..., 0]), "simcc_y": peak(xy[..., 1]), "coords": coords,
+                "score_logit": tf.gather(self.logits, i)[:, None]}
+
+
+def presence_loop(model, presence, jit, size=64):
+    """train_fast.FastLoop with the hard-sample options of train_recipe.sh, one batch per optimizer step, no EMA."""
+    args = U.build_parser().parse_args([
+        "--hf_dataset", "x", "--output_dir", "x", "--img_size", str(size), "--num_bins", str(size), "--sigma_px", "3.0",
+        "--w_simcc", "1.0", "--w_coord", "0.5", "--w_score", "0.5", "--accumulation_steps", "1", "--ema_decay", "0",
+        "--hard_mining", "--hard_mining_score", "--hard_mining_weight", "2.5", "--hard_mining_threshold", "12.0",
+        "--hard_mining_top_k", "0.0"])
+    args.batches_per_call, args.jit, args.presence_mining = 1, jit, presence
+    optimizer = tf.keras.optimizers.SGD(learning_rate=0.1)
+    trainer = U.Trainer(model, optimizer, size, args.sigma_px, args.tau, args.w_simcc, args.w_coord, args.w_score, platform="cpu")
+    trainer.hard_weight_on_score = args.hard_mining_score
+    return F.FastLoop(model, optimizer, trainer, args, len(PRESENCE_SAMPLES), False), trainer
+
+
+def presence_observation(loop, trainer, gt, has_doc):
+    """One training step on each sample alone: the weights the loop gave it on the presence loss and on the corner
+    losses, read as the losses it summed over the losses without weights (None: corners of an empty scene)."""
+    weights = []
+    for i in range(len(gt)):
+        batch = (tf.constant([[float(i)]]), tf.constant(gt[i:i + 1]), tf.constant(has_doc[i:i + 1]))
+        _, _, simcc, _, score, _ = trainer._compute_loss(*batch, training=True)
+        loop.sums.assign(tf.zeros([loop.N_SUMS]))
+        loop.train_core(tf.constant([[i]], tf.int64), *((t,) for t in batch), apply=True, full=True)
+        s = loop.sums.numpy()
+        weights.append((float(s[3] / score), float(s[1] / simcc) if has_doc[i] else None))
+    return weights
+
+
+def test_d24_presence_mining():
+    """
+    --presence_mining: the presence loss weighs the samples by how wrong their presence is, not by the error of their
+    corners. An empty scene the model takes for a document and a document with right corners and presence near 0 weigh
+    3.5 on the presence loss (the recipe: 1, their corners are right); a document with wrong corners and sure presence
+    weighs 3.5 on the corner losses and 1 on the presence loss (the recipe: 3.5 on both). Before mining starts every
+    weight is 1. The presence error is smoothed across observations as the corner error (OHEM_EMA_ALPHA): a sample
+    whose presence turns easy leaves the hard ones after a few observations. Without the option the loss is the
+    recipe's bit for bit. Same weights with the step compiled by XLA (--jit).
+    """
+    n = len(PRESENCE_SAMPLES)
+    has_doc = np.array([s[1] for s in PRESENCE_SAMPLES], np.float32)
+    gt = np.array([centred_square(0.25) if d else [0.0] * 8 for d in has_doc], np.float32)
+    pred = gt + np.array([0.25 if s[2] else 0.0 for s in PRESENCE_SAMPLES], np.float32)[:, None]
+    heavy, observations = 1.0 + 2.5, 12
+
+    def run(presence, jit=False):
+        tf.keras.backend.clear_session()
+        model = TableModel(pred, [s[3] for s in PRESENCE_SAMPLES], 64)
+        loop, trainer = presence_loop(model, presence, jit)
+        history = [presence_observation(loop, trainer, gt, has_doc)]          # mining not active yet
+        model.logits.assign([s[4] for s in PRESENCE_SAMPLES])
+        loop.hard_active.assign(True)
+        history += [presence_observation(loop, trainer, gt, has_doc) for _ in range(observations - 1)]
+        return history, loop, trainer
+
+    # what the option must give: the presence weight of the last sample follows its smoothed presence error
+    sig = lambda z: 1.0 / (1.0 + np.exp(-z))
+    first, then = abs(1.0 - sig(PRESENCE_SAMPLES[-1][3])), abs(1.0 - sig(PRESENCE_SAMPLES[-1][4]))
+    smoothed, turning = first, []
+    for _ in range(observations - 1):
+        turning.append(heavy if smoothed >= 0.1 else 1.0)
+        smoothed = F.OHEM_EMA_ALPHA * then + (1.0 - F.OHEM_EMA_ALPHA) * smoothed
+    active = [(heavy, None), (heavy, 1.0), (1.0, heavy), (1.0, 1.0), (1.0, None), (heavy, 1.0)]
+    want = [[(1.0, None if not d else 1.0) for d in has_doc]] + [
+        [w if i < n - 1 else (turning[k], 1.0) for i, w in enumerate(active)] for k in range(observations - 1)]
+
+    def same(a, b):
+        return all((x is None) == (y is None) and (x is None or abs(x - y) < 1e-4) for wa, wb in zip(a, b) for x, y in zip(wa, wb))
+
+    def table(history):
+        k_out = next((k for k, w in enumerate(history[1:], 1) if abs(w[-1][0] - heavy) > 1e-4), None)
+        first_active = ", ".join(f"{s[0]} {w[0]:.2f}/{'-' if w[1] is None else f'{w[1]:.2f}'}"
+                                 for s, w in zip(PRESENCE_SAMPLES, history[1]))
+        before = all(abs(p - 1.0) < 1e-4 and (c is None or abs(c - 1.0) < 1e-4) for p, c in history[0])
+        return f"presence/corner weights at the first active step: {first_active}; turning easy at {k_out}; before: all 1 {before}"
+
+    base, off_loop, off_trainer = run(False)
+    got, _, _ = run(True)
+    jit, _, _ = run(True, jit=True)
+
+    # option off: the loss of the recipe, bit for bit (its rule for the presence loss written here)
+    idx = tf.constant([np.arange(n)], tf.int64)
+    images, coords, labels = tf.constant(np.arange(n, dtype=np.float32)[:, None]), tf.constant(gt), tf.constant(has_doc)
+    w = off_loop.hard_weights(idx[0])
+    _, _, loss_simcc, loss_coord, _, logit = off_trainer._compute_loss(images, coords, labels, training=True, sample_weights=w)
+    bce = tf.nn.sigmoid_cross_entropy_with_logits(labels=labels[:, None], logits=logit)
+    score = tf.reduce_sum(bce[:, 0] * w) / tf.cast(tf.shape(bce)[0], tf.float32)
+    total = off_trainer.w_simcc * loss_simcc + off_trainer.w_coord * loss_coord + off_trainer.w_score * score
+    off_loop.sums.assign(tf.zeros([off_loop.N_SUMS]))
+    off_loop.train_core(idx, (images,), (coords,), (labels,), apply=True, full=True)
+    s = off_loop.sums.numpy()
+    assert s[0] == total.numpy() and s[3] == score.numpy() and all(c is None or abs(p - c) < 1e-4 for h in base for p, c in h), \
+        f"option off: total {s[0]!r} against the recipe's {total.numpy()!r}, presence loss {s[3]!r} against {score.numpy()!r}; {table(base)}"
+    assert same([x for h in got for x in h], [x for h in want for x in h]) and same([x for h in jit for x in h], [x for h in got for x in h]), \
+        f"--presence_mining: {table(got)} || want: {table(want)} || with --jit: {table(jit)} || recipe: {table(base)}"
+    return (f"--presence_mining (the same with --jit): {table(got)} || recipe: {table(base)} || option off: total loss "
+            f"{s[0]:.6f} equal bit for bit to the recipe's")
+
+
+def test_d24_presence_mining_run():
+    """
+    train_fast.py --presence_mining on a few generated photos, documents and empty scenes: three epochs with mining
+    active from the second, after every epoch the line of the presence hard samples (documents and empty scenes), the
+    state written next to that of the corners (hard_samples.npz) and read back when the run is resumed; config.json and
+    history.json record it. Refused without --hard_mining or --hard_mining_score, and when the state to resume was
+    written without the option.
+    """
+    import contextlib
+    import io
+    import json
+    import shutil
+    import tempfile
+    from pathlib import Path
+    tmp = Path(tempfile.mkdtemp(prefix="test_d24_"))
+    areas = [0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.7, 0.9]
+    n_docs, n_empty = len(areas), 4
+    write_images(tmp / "ds" / "train", "trainsrc", [(64, 48)] * (n_docs + n_empty), 0,
+                 [centred_square(a) for a in areas] + [[0.0] * 8] * n_empty, empty=range(n_docs, n_docs + n_empty))
+    write_images(tmp / "ds" / "val", "valsrc", [(64, 48)] * 8, 1, [centred_square(0.3)] * 8, empty=(6, 7))
+
+    def run(name, *extra, drop=()):
+        argv = ["train_fast.py", "--hf_dataset", str(tmp / "ds"), "--output_dir", str(tmp / "runs"), "--experiment_name", name,
+                "--epochs", "3", "--backbone", "mobilenetv2", "--alpha", "0.35", "--backbone_weights", "none", "--img_size", "64",
+                "--num_bins", "64", "--fpn_ch", "16", "--simcc_ch", "32", "--batch_size", "4", "--accumulation_steps", "2",
+                "--warmup_epochs", "1", "--num_workers", "1", "--val_split", "val", "--augment", "--hard_mining",
+                "--hard_mining_score", "--hard_mining_start", "0.34", "--hard_mining_threshold", "12.0", "--presence_mining", *extra]
+        argv = [a for a in argv if a not in drop]
+        tf.keras.backend.clear_session()
+        saved, sys.argv = sys.argv, argv
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                F.main()
+        except SystemExit as exc:
+            code = exc.code
+        finally:
+            sys.argv = saved
+        return code, out.getvalue(), err.getvalue().strip().splitlines()[-1] if err.getvalue().strip() else ""
+
+    try:
+        code, log, err = run("pres")
+        assert code == 0, f"train_fast.py --presence_mining: exit {code}, {err}"
+        lines = [tuple(map(int, m)) for m in re.findall(r"OHEM: .*presence: (\d+) hard \((\d+) documents, (\d+) empty\)", log)]
+        folder = tmp / "runs" / "pres"
+        state = np.load(folder / "hard_samples.npz")
+        indices, errors, hard = state["indices"], state["presence_errors"], state["presence_hard_mask"]
+        history = json.loads((folder / "history.json").read_text())["train"]
+        recorded = [(h["presence_hard"], h["presence_hard_documents"], h["presence_hard_empty"]) for h in history]
+        config = json.loads((folder / "config.json").read_text())
+        last = (int(hard.sum()), int(hard[indices < n_docs].sum()), int(hard[indices >= n_docs].sum()))
+        summary = (f"lines {lines}, history {recorded}, state of {len(indices)} samples: presence errors "
+                   f"{np.round(errors, 3).tolist()}, hard {last}")
+        assert len(lines) == 3 and all(p == d + e and d <= n_docs and e <= n_empty for p, d, e in lines) and lines[-1] == last \
+            and recorded == lines and sorted(indices.tolist()) == list(range(n_docs + n_empty)) \
+            and np.all((errors >= 0) & (errors <= 1)) and np.array_equal(hard, errors >= F.PRESENCE_HARD_ERROR) \
+            and "gradino-1 options: --presence_mining" in log and config["presence_mining"] is True, summary
+        assert "[OHEM: inactive until epoch 2]" in log and "ACTIVE" in log, f"mining start: {summary}"
+
+        code, resumed, err = run("pres", "--epochs", "1")
+        loaded = re.search(r"Loaded \d+ hard samples from checkpoint .*presence: (\d+) hard", resumed)
+        assert code == 0 and loaded and int(loaded.group(1)) == last[0], f"resumed: exit {code}, {err}, {loaded and loaded.group(0)}; {summary}"
+
+        refused = {}
+        for missing in ("--hard_mining", "--hard_mining_score"):
+            refused[missing] = run("refused", drop=(missing,))
+        (tmp / "runs" / "old").mkdir(parents=True)
+        np.savez(tmp / "runs" / "old" / "hard_samples.npz", indices=np.arange(3), errors=np.ones(3, np.float32),
+                 hard_mask=np.zeros(3, bool), threshold_px=12.0, top_k_fraction=0.0)
+        refused["state without presence"] = run("old")
+        assert all(c == 2 and "--presence_mining" in e for c, _, e in refused.values()), \
+            f"refusals: {({k: (c, e) for k, (c, _, e) in refused.items()})}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return (f"3 epochs, {summary}; resumed with {loaded.group(0)!r}; refused: "
+            + "; ".join(f"{k}: {e}" for k, (_, _, e) in refused.items()))
+
+
 TESTS = {"d13": test_d13_photometry_before_normalization, "d2": test_d2_edge_target, "d5": test_d5_loss_on_exported_path,
          "d3": test_d3_one_resize, "d1": test_d1_d18_one_geometry, "d23": test_d23_corner_order,
          "recipe": test_recipe_variables, "small": test_small_doc_repeat,
-         "small_gen": test_small_doc_repeat_generated}
+         "small_gen": test_small_doc_repeat_generated, "d24": test_d24_presence_mining,
+         "d24_run": test_d24_presence_mining_run}
 
 if __name__ == "__main__":
     wanted = sys.argv[1:] or list(TESTS)

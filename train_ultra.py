@@ -1231,7 +1231,7 @@ class Trainer:
 
         return mixed_images, mixed_coords, mixed_has_doc
 
-    def _compute_loss(self, images, coords_gt, has_doc, training, sample_weights=None):
+    def _compute_loss(self, images, coords_gt, has_doc, training, sample_weights=None, score_weights=None):
         """Compute total loss and its components.
 
         Args:
@@ -1240,6 +1240,8 @@ class Trainer:
             has_doc: Document presence mask [B]
             training: Boolean for training mode
             sample_weights: Optional per-sample weights [B] for OHEM (default: None, uses uniform weights)
+            score_weights: Optional per-sample weights [B] of the presence loss alone (train_fast.py
+                --presence_mining): they replace sample_weights there, whatever hard_weight_on_score says
         """
         outputs = self.model(images, training=training)
 
@@ -1289,13 +1291,16 @@ class Trainer:
 
         # Score loss. By default the hard samples do not weigh more here: they push the shared layers towards
         # the corners only. With hard_weight_on_score they weigh the same on both, normalized like the corner
-        # losses by the number of samples and not by the sum of the weights.
+        # losses by the number of samples and not by the sum of the weights. score_weights: weights of its own,
+        # same normalization.
         loss_score = tf.nn.sigmoid_cross_entropy_with_logits(
             labels=has_doc[:, None],
             logits=score_logit
         )
-        if sample_weights is not None and self.hard_weight_on_score:
-            loss_score = tf.reduce_sum(loss_score[:, 0] * sample_weights) / tf.cast(tf.shape(loss_score)[0], tf.float32)
+        if score_weights is None and self.hard_weight_on_score:
+            score_weights = sample_weights
+        if score_weights is not None:
+            loss_score = tf.reduce_sum(loss_score[:, 0] * score_weights) / tf.cast(tf.shape(loss_score)[0], tf.float32)
         else:
             loss_score = tf.reduce_mean(loss_score)
 

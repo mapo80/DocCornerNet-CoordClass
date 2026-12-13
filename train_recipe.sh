@@ -35,6 +35,9 @@
 #   SMALL_DOC_REPEAT=K --small_doc_repeat K: in every training epoch the real photos (folders train and val of the
 #                      dataset, not synthdoc_*; never the rows of --extra_data) of a document under 10% of the frame
 #                      appear K times, those between 10% and 20% round(sqrt(K)) times (unset or 1: the recipe as it was)
+#   PRESENCE_MINING=1  D24, --presence_mining: the presence loss weighs more the samples hard for presence (smoothed
+#                      |has_doc - sigmoid(logit)| of at least 0.1, documents and empty scenes alike) instead of those hard
+#                      for the corners; the corner losses keep the samples hard for the corners
 #
 # Every option that decides the result is written out, defaults included, as in the config.json of the
 # production run (v2_recipe_224_r2, A40). Not passed: --num_workers (loading speed only; it was 8 there) and
@@ -43,7 +46,7 @@
 # from was not recorded: here the backbone starts from the ImageNet weights. The log goes to
 # <output_dir>/<experiment_name>.log as well as to the terminal.
 set -euo pipefail
-[ $# -ge 3 ] || { sed -n '2,44p' "$0"; exit 1; }
+[ $# -ge 3 ] || { sed -n '2,47p' "$0"; exit 1; }
 DS=$1; OUT=$2; NAME=$3; shift 3
 SIZE=224
 if [ $# -gt 0 ] && [[ $1 != -* ]]; then SIZE=$1; shift; fi
@@ -61,6 +64,7 @@ on FIX_PHOTOMETRY && FIX_ARGS+=(--fix_photometry)
 on FIX_EDGE_TARGET && FIX_ARGS+=(--fix_edge_target)
 on FIX_GEOMETRY && FIX_ARGS+=(--fix_geometry)
 on FIX_CORNER_ORDER && FIX_ARGS+=(--fix_corner_order)
+on PRESENCE_MINING && FIX_ARGS+=(--presence_mining)
 case ${SMALL_DOC_REPEAT:-1} in
     1) ;;
     [2-9]|[1-9][0-9]) FIX_ARGS+=(--small_doc_repeat "$SMALL_DOC_REPEAT") ;;

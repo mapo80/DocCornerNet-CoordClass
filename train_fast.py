@@ -34,7 +34,8 @@ split folders; --extra_data adds the subfolders of another folder (synthetic spl
 --fix_photometry, --fix_edge_target, --fix_resize, --fix_geometry, --fix_corner_order: temporary options, one
 correction of "gradino 1" each, off by default (train_recipe.sh: FIX_* variables; test_recipe_fixes.py).
 --small_doc_repeat K, temporary too: the small real documents K times per training epoch (train_recipe.sh:
-SMALL_DOC_REPEAT).
+SMALL_DOC_REPEAT). --presence_mining, temporary too: the presence loss weighs the samples hard for presence, not those
+hard for the corners (train_recipe.sh: PRESENCE_MINING).
 
 Extra options: --log_every, --cache_dir, --seed, --train_list, --val_list, --extra_data, and two whose best value
 depends on the GPU
@@ -119,6 +120,9 @@ from train_ultra import (
 )
 
 OHEM_EMA_ALPHA = 0.3        # HardSampleTracker default in train_ultra.py
+# --presence_mining: a sample is hard for presence when its smoothed presence error |has_doc - sigmoid(logit)| is at
+# least this (the model gives under 0.9 to the right class). The first value tried, not a tuned one.
+PRESENCE_HARD_ERROR = 0.1
 
 
 def setup_platform():
@@ -518,6 +522,10 @@ class FastLoop:
             self.hard_err = tf.Variable(tf.zeros([n_train]), trainable=False)
             self.hard_seen = tf.Variable(tf.zeros([n_train]), trainable=False)
             self.hard_active = tf.Variable(False, trainable=False)
+        self.presence_mining = bool(getattr(args, "presence_mining", False))
+        if self.presence_mining:
+            # Per training sample: smoothed presence error, seen when hard_seen says so (both are updated together).
+            self.pres_err = tf.Variable(tf.zeros([n_train]), trainable=False)
         self.grad_sum = self.grad_count = None
         if self.per_call < self.accumulation:
             # An optimizer step spans several graph calls: the gradients wait here in between.
@@ -551,11 +559,24 @@ class FastLoop:
         hard = self.hard_mask(tf.gather(self.hard_err, idx), tf.gather(all_seen, idx), self.hard_err, all_seen)
         return tf.where(hard & self.hard_active, 1.0 + self.args.hard_mining_weight, 1.0)
 
-    def hard_update(self, idx, errors):
-        """Smoothed error of the samples of this batch: first value as it is, then an EMA."""
+    def presence_weights(self, idx):
+        """
+        --presence_mining: weight of the presence loss per sample, documents and empty scenes alike: 1, or
+        1 + hard_mining_weight once mining is active for the samples hard for presence (seen, and smoothed presence
+        error at least PRESENCE_HARD_ERROR), whatever the error of their corners.
+        """
+        hard = (tf.gather(self.hard_seen, idx) > 0.5) & (tf.gather(self.pres_err, idx) >= PRESENCE_HARD_ERROR)
+        return tf.where(hard & self.hard_active, 1.0 + self.args.hard_mining_weight, 1.0)
+
+    def hard_update(self, idx, errors, presence=None):
+        """Smoothed error of the samples of this batch: first value as it is, then an EMA. `presence`
+        (--presence_mining): their presence errors, smoothed the same way."""
         seen = tf.gather(self.hard_seen, idx) > 0.5
         smoothed = OHEM_EMA_ALPHA * errors + (1.0 - OHEM_EMA_ALPHA) * tf.gather(self.hard_err, idx)
         self.hard_err.scatter_nd_update(idx[:, None], tf.where(seen, smoothed, errors))
+        if presence is not None:
+            smoothed = OHEM_EMA_ALPHA * presence + (1.0 - OHEM_EMA_ALPHA) * tf.gather(self.pres_err, idx)
+            self.pres_err.scatter_nd_update(idx[:, None], tf.where(seen, smoothed, presence))
         self.hard_seen.scatter_nd_update(idx[:, None], tf.ones_like(errors))
 
     def hard_state(self):
@@ -569,19 +590,46 @@ class FastLoop:
         _, errors, hard = self.hard_state()
         return int(hard.sum()), float(errors[hard].mean()) if hard.any() else 0.0
 
+    def presence_state(self):
+        """--presence_mining: (indices of the seen samples, their presence errors, which are hard) as numpy."""
+        indices = np.nonzero(self.hard_seen.numpy() > 0.5)[0].astype(np.int64)
+        errors = self.pres_err.numpy()[indices]
+        return indices, errors, errors >= PRESENCE_HARD_ERROR
+
+    def presence_stats(self, has_doc):
+        """--presence_mining: how many samples are hard for presence, how many of them are documents and how many
+        empty scenes (has_doc: per training sample)."""
+        indices, _, hard = self.presence_state()
+        documents = np.asarray(has_doc, bool)[indices[hard]]
+        return int(hard.sum()), int(documents.sum()), int((~documents).sum())
+
     def hard_save(self, path):
+        """The file of HardSampleTracker.save in train_ultra.py; with --presence_mining, the presence state too
+        (presence_errors and presence_hard_mask, in the order of indices)."""
         indices, errors, hard = self.hard_state()
         if len(indices):
+            presence = {}
+            if self.presence_mining:
+                _, presence_errors, presence_hard = self.presence_state()
+                presence = {"presence_errors": presence_errors.astype(np.float32), "presence_hard_mask": presence_hard,
+                            "presence_threshold": PRESENCE_HARD_ERROR}
             np.savez(path, indices=indices, errors=errors.astype(np.float32), hard_mask=hard,
-                     threshold_px=self.hard_threshold, top_k_fraction=self.hard_top_k)
+                     threshold_px=self.hard_threshold, top_k_fraction=self.hard_top_k, **presence)
 
     def hard_load(self, path):
-        """Same file as HardSampleTracker.save in train_ultra.py. Call before the first step."""
+        """Same file as HardSampleTracker.save in train_ultra.py, or as hard_save. Call before the first step.
+        With --presence_mining the file must hold the presence state (ValueError otherwise)."""
         data = np.load(path)
+        if self.presence_mining and "presence_errors" not in data:
+            raise ValueError(f"--presence_mining: {path} was written without it and holds no presence state to resume")
         err, seen = np.zeros(self.hard_err.shape[0], np.float32), np.zeros(self.hard_err.shape[0], np.float32)
         err[data["indices"]], seen[data["indices"]] = data["errors"], 1.0
         self.hard_err.assign(err)
         self.hard_seen.assign(seen)
+        if self.presence_mining:
+            presence = np.zeros(self.pres_err.shape[0], np.float32)
+            presence[data["indices"]] = data["presence_errors"]
+            self.pres_err.assign(presence)
         if "threshold_px" in data:
             self.hard_threshold = float(data["threshold_px"])
         if "top_k_fraction" in data:
@@ -667,9 +715,10 @@ class FastLoop:
         summed, sums = None, []
         for j in range(n_batches):
             weights = self.hard_weights(idx[j]) if args.hard_mining else None
+            score_weights = self.presence_weights(idx[j]) if self.presence_mining else None
             with tf.GradientTape() as tape:
-                total, coords_pred, loss_simcc, loss_coord, loss_score, _ = trainer._compute_loss(
-                    images[j], coords[j], has_doc[j], training=True, sample_weights=weights)
+                total, coords_pred, loss_simcc, loss_coord, loss_score, score_logit = trainer._compute_loss(
+                    images[j], coords[j], has_doc[j], training=True, sample_weights=weights, score_weights=score_weights)
                 scaled = total
                 if self.mixed_precision and hasattr(self.optimizer, "scale_loss"):
                     scaled = self.optimizer.scale_loss(total)
@@ -677,7 +726,10 @@ class FastLoop:
             summed = gradients if summed is None else [a + g for a, g in zip(summed, gradients)]
 
             if args.hard_mining:
-                self.hard_update(idx[j], trainer.compute_per_sample_max_corner_error(coords_pred, coords[j], has_doc[j]))
+                presence = None
+                if self.presence_mining:                     # in [0, 1]
+                    presence = tf.abs(has_doc[j] - tf.sigmoid(tf.stop_gradient(score_logit))[:, 0])
+                self.hard_update(idx[j], trainer.compute_per_sample_max_corner_error(coords_pred, coords[j], has_doc[j]), presence)
             iou, corner_err = batch_metrics(coords_pred, coords[j], has_doc[j], args.img_size)
             sums.append(tf.stack([total, loss_simcc, loss_coord, loss_score, iou, corner_err, 1.0]))
 
@@ -865,6 +917,13 @@ def build_fast_parser():
                              "the epoch grows accordingly. Real: a row of the folders train, val (validation) of the "
                              "dataset not named synth*; the rows of val_synth and of --extra_data are generated and seen "
                              "once. Validation untouched. 1 = off." + temporary)
+    parser.add_argument("--presence_mining", action="store_true",
+                        help="D24: the presence loss weighs 1 + --hard_mining_weight, from the epoch of --hard_mining_start, "
+                             "the samples hard for presence, documents and empty scenes alike: smoothed error "
+                             "|has_doc - sigmoid(logit)| of at least 0.1 (PRESENCE_HARD_ERROR), smoothed across the epochs as "
+                             "the corner error. Otherwise it weighs the samples hard for the corners (an empty scene taken "
+                             "for a document is never hard). The corner losses keep the samples hard for the corners. Needs "
+                             "--hard_mining and --hard_mining_score." + temporary)
     parser.set_defaults(num_workers=CPUS)
     return parser
 
@@ -898,6 +957,9 @@ def main():
         parser.error("--output_dir is required")
     if args.small_doc_repeat < 1:
         parser.error("--small_doc_repeat must be 1 (off) or more")
+    if args.presence_mining and not (args.hard_mining and args.hard_mining_score):
+        parser.error("--presence_mining needs --hard_mining and --hard_mining_score: it changes which samples weigh more "
+                     "on the presence loss")
     if args.fix_edge_target and args.label_smoothing > 0:
         parser.error("--fix_edge_target makes the expected bin equal to the label; the uniform part of --label_smoothing would move it again")
     if args.data_root is not None and args.val_split == "validation":
@@ -957,6 +1019,7 @@ def main():
     device = "/GPU:0" if platform == "cuda" else None
     train_ds = make_dataset(train_images, train_coords.astype(np.float32), train_has_doc.astype(np.float32),
                             args.batch_size, training=True, group=loop_group(args), device=device, repeats=repeats)
+    train_is_doc = train_has_doc != 0                                                # --presence_mining: the log
     del train_images, train_coords, train_has_doc
     gc.collect()
     val_resize = "app" if args.fix_resize else args.val_resize
@@ -997,10 +1060,19 @@ def main():
 
     hard_start_epoch = int(args.epochs * args.hard_mining_start)
     hard_path = output_dir / "hard_samples.npz"
+
+    def presence_text(stats):
+        """--presence_mining: the samples hard for presence (stats: FastLoop.presence_stats), for the log."""
+        return f"; presence: {stats[0]} hard ({stats[1]} documents, {stats[2]} empty)" if args.presence_mining else ""
+
     if args.hard_mining and hard_path.exists():
-        loop.hard_load(hard_path)
+        try:
+            loop.hard_load(hard_path)
+        except ValueError as exc:
+            parser.error(str(exc))
         n_hard, avg_err = loop.hard_stats()
-        print(f"Loaded {n_hard} hard samples from checkpoint (avg err: {avg_err:.1f}px)", flush=True)
+        presence = loop.presence_stats(train_is_doc) if args.presence_mining else None
+        print(f"Loaded {n_hard} hard samples from checkpoint (avg err: {avg_err:.1f}px){presence_text(presence)}", flush=True)
 
     # ---------------------------------------------------------------- loop
     print("\n" + "=" * 80, flush=True)
@@ -1008,8 +1080,8 @@ def main():
           f"{loop_group(args)} batches per graph call, step {'compiled with XLA' if args.jit else 'not compiled'}", flush=True)
     print(f"augment={args.augment} rotation={args.rotation_range} perspective={args.perspective_intensity} "
           f"mixup={args.mixup_alpha} ema={args.ema_decay} hard_mining={args.hard_mining} lr_schedule={args.lr_schedule}", flush=True)
-    fixes = [k for k in ("fix_photometry", "fix_edge_target", "fix_resize", "fix_geometry", "fix_corner_order")
-             if getattr(args, k)]
+    fixes = [k for k in ("fix_photometry", "fix_edge_target", "fix_resize", "fix_geometry", "fix_corner_order",
+                         "presence_mining") if getattr(args, k)]
     print(f"gradino-1 options: {' '.join('--' + k for k in fixes) or 'none'}; use_gau={args.use_gau}; "
           f"small_doc_repeat={args.small_doc_repeat}", flush=True)
     print("The first steps of epoch 1 include the graph compilation.", flush=True)
@@ -1056,12 +1128,15 @@ def main():
         print(f"           IoU={val_metrics['mean_iou']:.4f}  R@90={val_metrics['recall_90'] * 100:.1f}%  "
               f"R@95={val_metrics['recall_95'] * 100:.1f}%  R@99={val_metrics['recall_99'] * 100:.1f}%  "
               f"cls_acc={val_metrics['cls_accuracy'] * 100:.1f}%  cls_f1={val_metrics['cls_f1']:.3f}  usable_IoU={val_metrics['usable_iou']:.4f}", flush=True)
+        presence = loop.presence_stats(train_is_doc) if args.presence_mining else None
         if args.hard_mining:
             n_hard, avg_err = loop.hard_stats()
-            print(f"           OHEM: {n_hard} hard samples (avg err: {avg_err:.1f}px) "
+            print(f"           OHEM: {n_hard} hard samples (avg err: {avg_err:.1f}px){presence_text(presence)} "
                   f"[{'ACTIVE' if epoch >= hard_start_epoch else 'inactive'}]", flush=True)
 
         history["train"].append(dict(zip(["loss", "loss_simcc", "loss_coord", "loss_score", "iou", "corner_err_px"], train_avg)))
+        if presence is not None:
+            history["train"][-1].update(zip(["presence_hard", "presence_hard_documents", "presence_hard_empty"], presence))
         history["val"].append({**dict(zip(["loss", "loss_simcc", "loss_coord", "loss_score"], val_losses)), **val_metrics,
                                "epoch_time_s": epoch_time, "train_img_per_s": train_rate})
 
