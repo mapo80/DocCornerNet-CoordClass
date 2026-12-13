@@ -1666,6 +1666,10 @@ def build_parser():
     parser.add_argument("--score_ch", type=int, default=0,
                         help="Channels of a stride-2 separable convolution placed before the pooling of the "
                              "document-presence output (0: none, the output reads the backbone level as it is)")
+    parser.add_argument("--score_pool", type=str, default="avg", choices=["avg", "avgmax", "avgmax_fine"],
+                        help="What the document-presence output reads of C5: avg its mean; avgmax its mean and its max; "
+                             "avgmax_fine those and the max of C4 after a 1x1 convolution to 32 channels "
+                             "(not avg: only with --score_from c5 and --score_ch 0)")
 
     # Loss
     parser.add_argument("--sigma_px", type=float, default=3.0,
@@ -1840,6 +1844,7 @@ def main():
         fc_expansion_dim=args.fc_expansion_dim,
         score_from=args.score_from,
         score_ch=args.score_ch,
+        score_pool=args.score_pool,
     )
     print(f"Parameters: {model.count_params():,}", flush=True)
     if args.use_gau:

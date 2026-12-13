@@ -3,8 +3,8 @@ The corrections of "gradino 1" (geometry and conventions), one temporary option 
 of train_recipe.sh each, written before the code that does them (red on the code before, green after). Each test
 measures the defect on the recipe as it is and checks that the option removes it; the options are set on the
 parsed arguments, so on code that does not know an option the test runs the old behaviour and fails with its
-numbers. The same for --small_doc_repeat and --presence_mining (D24, PRESENCE_MINING). CPU, generated data, about a
-minute.
+numbers. The same for --small_doc_repeat and --presence_mining (D24, PRESENCE_MINING), and for the weights of the
+epochs kept in checkpoints/ (ckpt). CPU, generated data, a few minutes.
 
     python test_recipe_fixes.py            # every test
     python test_recipe_fixes.py d13 d2     # only those
@@ -160,7 +160,7 @@ def recipe_command(env):
         f.write('#!/bin/sh\nshift 2\nfor a in "$@"; do printf "%s\\n" "$a"; done > "$ARGS_OUT"\n')
     os.chmod(fake, 0o755)
     out = os.path.join(tmp, "args.txt")
-    env = {**{k: v for k, v in os.environ.items() if not k.startswith("FIX_") and k not in ("SMALL_DOC_REPEAT", "PRESENCE_MINING")}, **env,
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("FIX_") and k not in ("SMALL_DOC_REPEAT", "PRESENCE_MINING", "SCORE_POOL", "MODEL")}, **env,
            "PATH": f"{tmp}:{os.environ['PATH']}", "ARGS_OUT": out, "SPLITS": "original"}
     subprocess.run(["bash", os.path.join(HERE, "train_recipe.sh"), os.path.join(tmp, "ds"), os.path.join(tmp, "out"),
                     "name"], env=env, check=True, capture_output=True)
@@ -172,7 +172,8 @@ def test_recipe_variables():
     """
     train_recipe.sh: each FIX_ variable and PRESENCE_MINING =1 changes the command line of train_fast.py by its option
     alone, and the result is accepted by train_fast.py; with no variable (or =0) the command is the recipe as it was,
-    with no temporary option. SMALL_DOC_REPEAT=K adds --small_doc_repeat K, =1 nothing.
+    with no temporary option. SMALL_DOC_REPEAT=K adds --small_doc_repeat K, =1 nothing. SCORE_POOL=<pooling> adds
+    --score_pool <pooling> to the model options; refused with MODEL=slim unless avg.
     """
     base = recipe_command({})
     assert not [a for a in base if a.startswith("--fix_") or a == "--presence_mining"], f"temporary options in the plain recipe: {base}"
@@ -198,6 +199,25 @@ def test_recipe_variables():
         except Exception:
             refused.append(bad)
     assert refused == ["0", "x", "-2"], f"SMALL_DOC_REPEAT accepted {sorted({'0', 'x', '-2'} - set(refused))}"
+    # SCORE_POOL=<pooling>: the pooling of the presence output, next to the model options; unset: the recipe as it was
+    pools = {}
+    for pool in ("avg", "avgmax", "avgmax_fine"):
+        got = recipe_command({"SCORE_POOL": pool})
+        at = base.index("--fc_expansion_dim") + 2
+        assert got == base[:at] + ["--score_pool", pool] + base[at:], \
+            f"SCORE_POOL={pool}: added {[a for a in got if a not in base]}, at {[i for i, a in enumerate(got) if a == '--score_pool']}"
+        pools[pool] = parser.parse_args(got).score_pool
+    assert pools == {p: p for p in pools}, f"SCORE_POOL parsed as {pools}"
+    slim = recipe_command({"MODEL": "slim"})
+    at = slim.index("--score_ch") + 2
+    assert recipe_command({"MODEL": "slim", "SCORE_POOL": "avg"}) == slim[:at] + ["--score_pool", "avg"] + slim[at:], "MODEL=slim SCORE_POOL=avg"
+    pool_refused = []
+    for bad in ({"SCORE_POOL": "max"}, {"SCORE_POOL": ""}, {"MODEL": "slim", "SCORE_POOL": "avgmax"}):
+        try:
+            recipe_command(bad)
+        except Exception:
+            pool_refused.append(bad)
+    assert len(pool_refused) == 3, f"SCORE_POOL refused only {pool_refused}"
     # FIX_CORNER_ORDER=1 with FIX_GEOMETRY=1: train_fast.py refuses the pair (the second reorders the corners already)
     import contextlib
     import io
@@ -215,6 +235,8 @@ def test_recipe_variables():
         f"FIX_GEOMETRY=1 FIX_CORNER_ORDER=1: train_fast.py exit {code}, {err.getvalue().strip()[-300:]!r}"
     return (f"{len(base)} arguments in the plain recipe; " + ", ".join(f"{v}=1 -> +{a} -{r}" for v, (a, r) in RECIPE_VARIABLES.items())
             + "; SMALL_DOC_REPEAT=4 -> +['--small_doc_repeat', '4'], =1 nothing, 0/x/-2 refused; "
+            + "SCORE_POOL=avg/avgmax/avgmax_fine -> +['--score_pool', <pooling>] after the model options, max/empty refused, "
+            + "with MODEL=slim only avg; "
             + f"FIX_GEOMETRY=1 with FIX_CORNER_ORDER=1 refused by train_fast.py: {err.getvalue().strip().splitlines()[-1]}")
 
 
@@ -858,11 +880,90 @@ def test_d24_presence_mining_run():
             + "; ".join(f"{k}: {e}" for k, (_, _, e) in refused.items()))
 
 
+def h5_arrays(path):
+    """Every dataset of a weights file, by path."""
+    import h5py
+    found = {}
+    with h5py.File(path, "r") as f:
+        f.visititems(lambda name, obj: found.__setitem__(name, obj[()]) if isinstance(obj, h5py.Dataset) else None)
+    return found
+
+
+def test_epoch_checkpoints():
+    """
+    The EMA weights of the epochs from CHECKPOINT_FROM, every CHECKPOINT_EVERY, in checkpoints/epoch_NNN.weights.h5
+    (here from 2 every 1, on 3 epochs with augmentation, EMA and hard mining): those files and no others, each loaded by
+    the model, the last equal to final_model.weights.h5. Saving them changes nothing: the run without them (from
+    beyond the last epoch) leaves final and best weights equal bit for bit and the same history (times aside).
+    """
+    import contextlib
+    import io
+    import json
+    import shutil
+    import tempfile
+    from pathlib import Path
+    tmp = Path(tempfile.mkdtemp(prefix="test_ckpt_"))
+    write_images(tmp / "ds" / "train", "trainsrc", [(64, 48)] * 12, 0, [centred_square(a) for a in np.linspace(0.1, 0.9, 12)])
+    write_images(tmp / "ds" / "val", "valsrc", [(64, 48)] * 8, 1, [centred_square(0.3)] * 8, empty=(6, 7))
+    argv = ["train_fast.py", "--hf_dataset", str(tmp / "ds"), "--output_dir", str(tmp / "runs"), "--epochs", "3",
+            "--backbone", "mobilenetv2", "--alpha", "0.35", "--backbone_weights", "none", "--img_size", "64", "--num_bins", "64",
+            "--fpn_ch", "16", "--simcc_ch", "32", "--batch_size", "4", "--accumulation_steps", "2", "--warmup_epochs", "1",
+            "--num_workers", "1", "--val_split", "val", "--augment", "--ema_decay", "0.9", "--hard_mining",
+            "--hard_mining_start", "0.34"]
+    saved_constants = {k: getattr(F, k) for k in ("CHECKPOINT_FROM", "CHECKPOINT_EVERY") if hasattr(F, k)}
+
+    def run(name, first):
+        F.CHECKPOINT_FROM, F.CHECKPOINT_EVERY = first, 1
+        tf.keras.backend.clear_session()
+        saved, sys.argv = sys.argv, argv + ["--experiment_name", name]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                F.main()
+        finally:
+            sys.argv = saved
+        return tmp / "runs" / name
+
+    def history(folder):
+        h = json.loads((folder / "history.json").read_text())
+        return {k: [{m: v for m, v in e.items() if m not in ("epoch_time_s", "train_img_per_s")} for e in h[k]] for k in h}
+
+    try:
+        with_ckpt, without = run("with", 2), run("without", 10 ** 6)
+        files = sorted(p.name for p in (with_ckpt / "checkpoints").glob("*")) if (with_ckpt / "checkpoints").exists() else []
+        assert files == ["epoch_002.weights.h5", "epoch_003.weights.h5"], f"checkpoints/ of the run from 2 every 1 on 3 epochs: {files}"
+        none = sorted(p.name for p in (without / "checkpoints").glob("*")) if (without / "checkpoints").exists() else []
+        assert none == [], f"checkpoints/ of the run from beyond the last epoch: {none}"
+        model = F.build_model(U.build_parser().parse_args(argv[1:]))
+        for name in files:
+            model.load_weights(str(with_ckpt / "checkpoints" / name))
+        final, last = h5_arrays(with_ckpt / "final_model.weights.h5"), h5_arrays(with_ckpt / "checkpoints" / files[-1])
+        assert final.keys() == last.keys() and all(np.array_equal(final[k], last[k]) for k in final), \
+            f"{files[-1]} differs from final_model.weights.h5 in {[k for k in final if not np.array_equal(final[k], last.get(k))][:5]}"
+        epoch2 = h5_arrays(with_ckpt / "checkpoints" / files[0])
+        moved = sum(not np.array_equal(epoch2[k], last[k]) for k in last)
+        assert moved > 0, "epoch 2 and epoch 3 checkpoints are the same weights"
+        same = {}
+        for f in ("final_model.weights.h5", "best_model.weights.h5"):
+            a, b = h5_arrays(with_ckpt / f), h5_arrays(without / f)
+            same[f] = a.keys() == b.keys() and all(np.array_equal(a[k], b[k]) for k in a)
+        same["history.json"] = history(with_ckpt) == history(without)
+        assert all(same.values()), f"with checkpoints against without, equal: {same}"
+    finally:
+        for k in ("CHECKPOINT_FROM", "CHECKPOINT_EVERY"):
+            if k in saved_constants:
+                setattr(F, k, saved_constants[k])
+            elif hasattr(F, k):
+                delattr(F, k)
+        shutil.rmtree(tmp, ignore_errors=True)
+    return (f"checkpoints {files}, each loaded; {files[-1]} = final_model.weights.h5 ({len(final)} arrays), epoch 2 differs "
+            f"in {moved}; with against without checkpoints, equal bit for bit: {same}")
+
+
 TESTS = {"d13": test_d13_photometry_before_normalization, "d2": test_d2_edge_target, "d5": test_d5_loss_on_exported_path,
          "d3": test_d3_one_resize, "d1": test_d1_d18_one_geometry, "d23": test_d23_corner_order,
          "recipe": test_recipe_variables, "small": test_small_doc_repeat,
          "small_gen": test_small_doc_repeat_generated, "d24": test_d24_presence_mining,
-         "d24_run": test_d24_presence_mining_run}
+         "d24_run": test_d24_presence_mining_run, "ckpt": test_epoch_checkpoints}
 
 if __name__ == "__main__":
     wanted = sys.argv[1:] or list(TESTS)

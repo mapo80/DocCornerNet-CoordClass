@@ -131,6 +131,7 @@ def main():
         fc_expansion_dim=cfg.get("fc_expansion_dim", 256),
         score_from=cfg.get("score_from", "c5"),
         score_ch=cfg.get("score_ch", 0),
+        score_pool=cfg.get("score_pool", "avg"),
     )
 
     # Load weights

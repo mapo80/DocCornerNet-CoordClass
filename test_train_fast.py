@@ -206,9 +206,12 @@ for name, (a, mixed) in recipes.items():
 recipe = ["--hf_dataset", "x", "--backbone", "mobilenetv2", "--alpha", "0.35", "--backbone_weights", "none",
           "--img_size", "224", "--num_bins", "224", "--fpn_ch", "32", "--simcc_ch", "96"]
 sizes = {name: F.build_model(U.build_parser().parse_args(recipe + extra)).count_params()
-         for name, extra in (("production", ["--use_gau", "--gau_hidden_dim", "64", "--fc_expansion_dim", "256"]), ("slim", ["--score_from", "c4"]), ("slim with a presence block", ["--score_from", "c4", "--score_ch", "96"]))}
+         for name, extra in (("production", ["--use_gau", "--gau_hidden_dim", "64", "--fc_expansion_dim", "256"]), ("slim", ["--score_from", "c4"]), ("slim with a presence block", ["--score_from", "c4", "--score_ch", "96"]),
+                             ("production avgmax", ["--use_gau", "--gau_hidden_dim", "64", "--fc_expansion_dim", "256", "--score_pool", "avgmax"]),
+                             ("production avgmax_fine", ["--use_gau", "--gau_hidden_dim", "64", "--fc_expansion_dim", "256", "--score_pool", "avgmax_fine"]))}
 check("model options of the command line reach the trained model",
-      sizes == {"production": 547003, "slim": 182569, "slim with a presence block": 203017}, str(sizes))
+      sizes == {"production": 547003, "slim": 182569, "slim with a presence block": 203017, "production avgmax": 548283,
+                "production avgmax_fine": 554587}, str(sizes))
 
 # The value the best epoch is chosen by: what the application gets, presence output included.
 square = np.array([.2, .2, .8, .2, .8, .8, .2, .8], np.float32)

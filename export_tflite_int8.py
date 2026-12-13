@@ -569,6 +569,7 @@ def main():
         fc_expansion_dim=fc_expansion_dim,
         score_from=str(cfg.get("score_from", "c5")),
         score_ch=int(cfg.get("score_ch", 0)),
+        score_pool=str(cfg.get("score_pool", "avg")),
     )
     base_model.load_weights(str(weights_path))
     print(f"Loaded weights. Params: {base_model.count_params():,}")
@@ -594,6 +595,7 @@ def main():
         fc_expansion_dim=fc_expansion_dim,
         score_from=str(cfg.get("score_from", "c5")),
         score_ch=int(cfg.get("score_ch", 0)),
+        score_pool=str(cfg.get("score_pool", "avg")),
         conv1d_as_conv2d=True,
         axis_mean_impl=str(args.axis_mean_impl),
         global_pool_impl=str(args.global_pool_impl),

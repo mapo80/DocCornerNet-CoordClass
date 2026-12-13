@@ -544,6 +544,36 @@ class GlobalAveragePool2DAsAvgPool(layers.Layer):
 
 
 @register_keras_serializable(package="doccorner")
+class GlobalMaxPool2DAsMaxPool(layers.Layer):
+    """Global max pooling as one max pooling whose window is the whole map: [B, H, W, C] -> [B, C].
+
+    TFLite gets a MAX_POOL_2D, which XNNPACK runs in int8 inside the partition of the model; the same operation in
+    training and in the export (no REDUCE_MAX).
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._h = None
+        self._w = None
+        self._c = None
+
+    def build(self, input_shape):
+        if len(input_shape) != 4:
+            raise ValueError(f"GlobalMaxPool2DAsMaxPool expects rank-4 NHWC input, got shape={input_shape}")
+        h, w, c = input_shape[1], input_shape[2], input_shape[3]
+        if h is None or w is None or c is None:
+            raise ValueError("GlobalMaxPool2DAsMaxPool requires static H/W/C for TFLite/XNNPACK-friendly export.")
+        self._h = int(h)
+        self._w = int(w)
+        self._c = int(c)
+        super().build(input_shape)
+
+    def call(self, inputs):
+        x = tf.nn.max_pool2d(inputs, ksize=(self._h, self._w), strides=(1, 1), padding="VALID")
+        return tf.reshape(x, [-1, self._c])
+
+
+@register_keras_serializable(package="doccorner")
 class NearestUpsample2x(layers.Layer):
     """2x nearest-neighbor upsampling using only RESHAPE+MUL broadcasting (XNNPACK-friendly)."""
 
@@ -937,6 +967,7 @@ def build_doccorner_simcc_v3(
     fc_expansion_dim: int = 0,
     score_from: str = "c5",
     score_ch: int = 0,
+    score_pool: str = "avg",
 ):
     """
     Build DocCornerNetV3 model with correct SimCC (MMPose style).
@@ -965,6 +996,9 @@ def build_doccorner_simcc_v3(
         use_gau: Enable Gated Attention Unit for corner relationship modeling (RTMPose-inspired)
         gau_hidden_dim: Hidden dimension for GAU self-attention (default 64)
         fc_expansion_dim: FC expansion dimension before classification (0=disabled, 256=RTMPose default)
+        score_pool: What the presence output reads of C5. 'avg': its mean. 'avgmax': its mean and its max.
+            'avgmax_fine': those and the max of C4 (stride 16) after a 1x1 convolution to 32 channels. Only with
+            score_from 'c5' and score_ch 0 unless 'avg'.
 
     Returns:
         Keras Model with outputs dict
@@ -1145,6 +1179,11 @@ def build_doccorner_simcc_v3(
     # half of the weights of the model with MobileNetV2 0.35), are not part of the model at all.
     if score_from not in ("c5", "c4"):
         raise ValueError(f"score_from must be 'c5' or 'c4', got {score_from!r}")
+    if score_pool not in ("avg", "avgmax", "avgmax_fine"):
+        raise ValueError(f"score_pool must be 'avg', 'avgmax' or 'avgmax_fine', got {score_pool!r}")
+    if score_pool != "avg" and (score_from != "c5" or score_ch > 0):
+        raise ValueError(f"score_pool {score_pool!r} reads C5 as it is: it needs score_from 'c5' and score_ch 0 "
+                         f"(got {score_from!r}, {score_ch})")
     score_source = c5 if score_from == "c5" else c4
     if score_ch > 0:
         # A block of its own before the pooling. Read straight from C4, the output is one neuron on the mean of
@@ -1154,6 +1193,17 @@ def build_doccorner_simcc_v3(
         score_source = layers.BatchNormalization(name="score_bn")(score_source)
         score_source = layers.ReLU(6.0, name="score_relu")(score_source)
     score_features = GlobalAveragePool2DAsAvgPool(impl=score_pool_impl_resolved, name="score_gap")(score_source)
+    if score_pool != "avg":
+        # A document of 2-10% of the frame covers 1-5 of the 49 cells of C5: the mean all but hides it, the max keeps it.
+        pooled = [score_features, GlobalMaxPool2DAsMaxPool(name="score_max")(score_source)]
+        if score_pool == "avgmax_fine":
+            # The same at stride 16 (C4, 14x14 at 224 px), where such a document covers 4-20 of 196 cells. C4 rather
+            # than the FPN level of that stride (fpn_lat_c4_bn): that one is linear and trained by the corner losses alone.
+            fine = layers.Conv2D(32, 1, use_bias=False, name="score_fine_conv")(c4)
+            fine = layers.BatchNormalization(name="score_fine_bn")(fine)
+            fine = layers.ReLU(6.0, name="score_fine_relu")(fine)
+            pooled.append(GlobalMaxPool2DAsMaxPool(name="score_fine_max")(fine))
+        score_features = layers.Concatenate(name="score_features")(pooled)
     score_logit = layers.Dense(
         1,
         bias_initializer=keras.initializers.Constant(score_init_bias),
@@ -1200,6 +1250,7 @@ def create_model(
     fc_expansion_dim: int = 0,
     score_from: str = "c5",
     score_ch: int = 0,
+    score_pool: str = "avg",
 ):
     """
     Factory function to create DocCornerNetV3 training model with SimCC.
@@ -1221,6 +1272,7 @@ def create_model(
         use_gau: Enable Gated Attention Unit for corner relationships (default False)
         gau_hidden_dim: GAU hidden dimension (default 64)
         fc_expansion_dim: FC expansion dimension (0=disabled, 256=RTMPose default)
+        score_pool: Pooling of the presence output ('avg', 'avgmax', 'avgmax_fine'; see build_doccorner_simcc_v3)
 
     Returns:
         DocCornerNetV3 Keras Model (training version)
@@ -1248,6 +1300,7 @@ def create_model(
         fc_expansion_dim=fc_expansion_dim,
         score_from=score_from,
         score_ch=score_ch,
+        score_pool=score_pool,
     )
 
 

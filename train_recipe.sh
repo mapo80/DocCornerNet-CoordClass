@@ -8,6 +8,9 @@
 #   MODEL=production (default) or slim: slim has no GAU and no FC expansion, and its backbone ends at
 #   stride 16; the document-presence output reads that level through a small block of its own. About 37%
 #   of the weights.
+#   SCORE_POOL=avg, avgmax or avgmax_fine: --score_pool, what the document-presence output reads of C5 (avg its
+#   mean; avgmax its mean and its max; avgmax_fine those and the max of C4 through a 1x1 convolution to 32
+#   channels); unset: the recipe as it was (avg). With MODEL=slim only avg.
 #   SPLITS=v2_1 (default): train and validation are the lists splits/v2_1/train.txt and val.txt (whole groups
 #   of related images, no copy of a validation image in training; see splits/v2_1/README.md). Their synthetic
 #   validation images are in the folder EXTRA_DATA (default: DocCornerDataset_<SPLITS>_extra next to
@@ -46,7 +49,7 @@
 # from was not recorded: here the backbone starts from the ImageNet weights. The log goes to
 # <output_dir>/<experiment_name>.log as well as to the terminal.
 set -euo pipefail
-[ $# -ge 3 ] || { sed -n '2,47p' "$0"; exit 1; }
+[ $# -ge 3 ] || { sed -n '2,50p' "$0"; exit 1; }
 DS=$1; OUT=$2; NAME=$3; shift 3
 SIZE=224
 if [ $# -gt 0 ] && [[ $1 != -* ]]; then SIZE=$1; shift; fi
@@ -57,6 +60,15 @@ case ${MODEL:-production} in
     slim)       MODEL_ARGS=(--score_from c4 --score_ch 96) ;;
     *) echo "MODEL must be production or slim"; exit 1 ;;
 esac
+if [ -n "${SCORE_POOL+set}" ]; then
+    case $SCORE_POOL in
+        avg|avgmax|avgmax_fine) ;;
+        *) echo "SCORE_POOL must be avg, avgmax or avgmax_fine"; exit 1 ;;
+    esac
+    [ "${MODEL:-production}" = production ] || [ "$SCORE_POOL" = avg ] \
+        || { echo "SCORE_POOL=$SCORE_POOL needs MODEL=production (slim reads C4 through a block of its own)"; exit 1; }
+    MODEL_ARGS+=(--score_pool "$SCORE_POOL")
+fi
 if [ "$(uname)" = Darwin ]; then JIT=(); else JIT=(--jit); fi
 FIX_ARGS=()
 on() { case ${!1:-0} in 1) return 0 ;; 0) return 1 ;; *) echo "$1 must be 1 or 0"; exit 1 ;; esac; }

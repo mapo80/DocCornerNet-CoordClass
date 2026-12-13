@@ -27,6 +27,11 @@ Every run records in its config.json, next to the options, the command, the code
 of uncommitted changes, written to code.diff), the versions of the libraries, the machine and a fingerprint
 of the data it trained on (test_train_record.py).
 
+Weights written (the EMA ones when --ema_decay is on): best_model.weights.h5 at every new best epoch of the
+validation, final_model.weights.h5 at the end, and checkpoints/epoch_NNN.weights.h5 at the end of epoch 20, 25, 30,
+... (CHECKPOINT_FROM, CHECKPOINT_EVERY), to choose the epoch offline on other data; saving them changes nothing in
+the training (test_recipe_fixes.py, ckpt).
+
 --train_list/--val_list train and validate on the rows named in two text files, taken from the folders train,
 val (validation) and val_synth of the dataset (the split lists of splits/, e.g. splits/v2_1), instead of the
 split folders; --extra_data adds the subfolders of another folder (synthetic splits kept apart from the dataset).
@@ -123,6 +128,9 @@ OHEM_EMA_ALPHA = 0.3        # HardSampleTracker default in train_ultra.py
 # --presence_mining: a sample is hard for presence when its smoothed presence error |has_doc - sigmoid(logit)| is at
 # least this (the model gives under 0.9 to the right class). The first value tried, not a tuned one.
 PRESENCE_HARD_ERROR = 0.1
+# Weights kept for the offline choice of the epoch: checkpoints/epoch_NNN.weights.h5 from epoch 20, every 5 epochs.
+CHECKPOINT_FROM = 20
+CHECKPOINT_EVERY = 5
 
 
 def setup_platform():
@@ -801,13 +809,27 @@ class FastLoop:
 # Training
 # ============================================================================
 
-def save_best(loop, model, output_dir):
-    """A new best epoch: the weights (the averaged ones when EMA is on). Nothing else, to keep the epoch short."""
+def save_weights(loop, model, path):
+    """The weights (the averaged ones when EMA is on), then the training weights back. No random draw."""
     if loop.ema is not None:
         loop.ema_apply()
-    model.save_weights(str(Path(output_dir) / "best_model.weights.h5"))
+    model.save_weights(str(path))
     if loop.ema is not None:
         loop.ema_restore()
+
+
+def save_best(loop, model, output_dir):
+    """A new best epoch: the weights. Nothing else, to keep the epoch short."""
+    save_weights(loop, model, Path(output_dir) / "best_model.weights.h5")
+
+
+def save_checkpoint(loop, model, output_dir, epoch):
+    """The weights of epoch `epoch` (from 1) in checkpoints/epoch_NNN.weights.h5, if it is one of those kept."""
+    if epoch >= CHECKPOINT_FROM and epoch % CHECKPOINT_EVERY == 0:
+        folder = Path(output_dir) / "checkpoints"
+        folder.mkdir(exist_ok=True)
+        save_weights(loop, model, folder / f"epoch_{epoch:03d}.weights.h5")
+        print(f"  checkpoint: checkpoints/epoch_{epoch:03d}.weights.h5", flush=True)
 
 
 def export_best(model, output_dir):
@@ -849,7 +871,7 @@ def build_model(args):
         backbone=args.backbone, alpha=args.alpha, backbone_weights=_normalize_backbone_weights(args.backbone_weights),
         fpn_ch=args.fpn_ch, simcc_ch=args.simcc_ch, img_size=args.img_size, num_bins=args.num_bins, tau=args.tau,
         use_gau=args.use_gau, gau_hidden_dim=args.gau_hidden_dim, fc_expansion_dim=args.fc_expansion_dim,
-        score_from=args.score_from, score_ch=args.score_ch,
+        score_from=args.score_from, score_ch=args.score_ch, score_pool=args.score_pool,
     )
 
 
@@ -1155,6 +1177,7 @@ def main():
                     lr_no_improve = 0
                     print(f"  -> Reduced LR to {current_lr:.2e}", flush=True)
 
+        save_checkpoint(loop, model, output_dir, epoch + 1)
         with open(output_dir / "history.json", "w") as f:
             json.dump(history, f, indent=2)
         if no_improve >= args.patience:
