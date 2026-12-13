@@ -5,12 +5,14 @@ on the lists as they are, with every training list of <lists_dir>/variants as --
 copy of the lists and of the extra folder (shards linked, provenance rewritten, the first train_synth shard
 rewritten) with one defect of each kind (each must be named), once on the lists as they are with a copy of the
 variant list train_subst_oldsynth.txt and of its folder train_oldsynth (provenance rewritten, the first shard
-rewritten) with one defect of each kind of the variants (each must be named).
+rewritten) with one defect of each kind of the variants (each must be named), among them names cited by the old
+generator (*_photo_original) that are not a copy, bytes and label, of their source, or that touch val.txt.
 Three runs of check_v2_1.py, one at a time: about 1 min, 1.5 GB.
 
     python splits/test_check_v2_1.py <dataset_dir> <extra_dir> --scratch <dir> [--splits <lists_dir>]
 """
 import argparse
+import hashlib
 import json
 import shutil
 import subprocess
@@ -63,6 +65,21 @@ def shift_corners(src, dst, name, rename=None):
             r["filename"] = (rename or {}).get(r["filename"], r["filename"])
         writer.write_table(pa.Table.from_pylist(rows, schema=pf.schema_arrow))
     writer.close()
+
+
+def same_bytes_other_label(dataset, train_real, listed):
+    """(n, t): a real image n of the dataset's train/val folders, in no list, with the bytes of the image t of
+    train_real and another label (is_negative or a corner, exactly). One pass over the images of the two folders."""
+    info = {}
+    for folder in ("train", "val"):
+        for shard in sorted((dataset / folder).glob("*.parquet")):
+            for b in pq.ParquetFile(shard).iter_batches(batch_size=250, columns=["filename", "is_negative", "image"] + CORNERS):
+                d = b.to_pydict()
+                for i, n in enumerate(d["filename"]):
+                    info[n] = (hashlib.sha1(d["image"][i]["bytes"]).hexdigest(), d["is_negative"][i], [d[c][i] for c in CORNERS])
+    by_sha = {info[t][0]: t for t in train_real}
+    return next((n, by_sha[info[n][0]]) for n in sorted(info)
+                if n not in listed and info[n][0] in by_sha and info[n][1:] != info[by_sha[info[n][0]]][1:])
 
 
 def main():
@@ -171,8 +188,25 @@ def main():
         wrong_src, no_src = kept[-1], kept[-2]
         wrong_src["document_photo"] = real["val"][0]
         no_src["scene_photo"] = None
+        # the names the old generator cited (*_photo_original): one with other bytes than its source, one with the
+        # same bytes and another label, one in a group of val.txt
+        not_copy, other_label, near_val = kept[-3], kept[-4], kept[-5]
+        not_copy["scene_photo_original"] = next(n for n in real["train"] if n != not_copy["scene_photo"])
+        relabelled, canonical = same_bytes_other_label(dataset, real["train"], {n for k in LISTS for n in lists[k]} | synthetic)
+        other_label["scene_photo"], other_label["scene_photo_original"] = canonical, relabelled
+        near_val["document_photo_original"] = real["val"][2]
         dropped = lists["train"][0]
-        added = [real["val"][1], lists["control"][0], lists["test_clean"][0], old_train, excluded[0], names[-1]]
+        # real images of the train/val folders in no list: one whose group touches test_clean, one whose copies
+        # have different labels (label_conflicts.tsv)
+        listed = {n for k in LISTS for n in lists[k]} | set(excluded)
+        groups = [line.rstrip("\n").split("\t") for line in (HERE / "relations" / "groups.tsv").read_text().splitlines()[1:]]
+        group = {n: g for _, n, g, _ in groups}
+        clean_groups = {group[n] for n in lists["test_clean"]}
+        clean_relative = next(n for split, n, g, _ in groups if split in ("train", "val") and n not in listed and g in clean_groups)
+        conflict_copy = next(c.split("/", 1)[1] for line in (splits / "label_conflicts.tsv").read_text().splitlines()[1:]
+                             for c in line.split("\t")[2].split(","))
+        added = [real["val"][1], lists["control"][0], lists["test_clean"][0], old_train, excluded[0], names[-1],
+                 clean_relative, conflict_copy]
         variant = tmp / "variant" / VARIANT
         variant.parent.mkdir()
         variant.write_text("\n".join([n for n in names if n != dropped] + added) + "\n")
@@ -206,6 +240,18 @@ def main():
                                                     f"{wrong_src['filename']} <- {real['val'][0]}"),
             "variant: an added image without both sources": (f"{v}: added images without scene_photo and document_photo",
                                                              no_src["filename"]),
+            "variant: an added real image whose group touches test_clean": (
+                f"{v}: added real images whose group touches val.txt, control.txt or test_clean.txt", clean_relative),
+            "variant: an added copy with different labels": (f"{v}: copies with different labels", conflict_copy),
+            "variant: a *_photo_original with other bytes than its source": (
+                f"{v}: added images whose *_photo_original is not a real photo with the bytes and the label of its *_photo",
+                f"{not_copy['filename']} <- {not_copy['scene_photo_original']}"),
+            "variant: a *_photo_original with the bytes of its source and another label": (
+                f"{v}: added images whose *_photo_original is not a real photo with the bytes and the label of its *_photo",
+                f"{other_label['filename']} <- {relabelled}"),
+            "variant: a *_photo_original whose group touches val.txt": (
+                f"{v}: added images whose *_photo_original is in the halo of the control, in excluded.tsv or in a group "
+                f"that touches val.txt, control.txt or test_clean.txt", f"{near_val['filename']} <- {real['val'][2]}"),
         }
         code, out = check(dataset, v_extra, args.splits, [variant])
         lines = out.splitlines()

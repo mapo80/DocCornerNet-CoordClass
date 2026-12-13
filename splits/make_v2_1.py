@@ -445,7 +445,7 @@ def tables(res, summary):
     return "\n".join(md) + "\n"
 
 
-def main():
+def parser():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("dataset", type=Path)
     ap.add_argument("extra", type=Path, help="the folder of the synthetic images made for this split (train_synth, val_synth, control_synth)")
@@ -465,7 +465,11 @@ def main():
                     help="copies whose labels differ by more (fraction of the side; 1/224 = one pixel at 224) are left out")
     ap.add_argument("--val_halo", action="store_true",
                     help="keep the halo of val out of train too, as that of the control (not done: see the README)")
-    args = ap.parse_args()
+    return ap
+
+
+def main():
+    args = parser().parse_args()
 
     res = build(args)
     rows, lists = res["rows"], res["lists"]

@@ -28,10 +28,16 @@ with 1 and names the offending files if any check fails.
     of <extra_dir>, e.g. train_subst, train_oldsynth): those folders are read too, and every name of every folder
     read is a row of one folder only; their rows, provenance.jsonl and names.txt name the same images; the list
     has every name of train.txt, no name twice, no name of the other lists, of the old generator or of
-    excluded.tsv, no image with the bytes of one of the other lists or twice; every name is a row of the
-    folders of train.txt or of those folders, every added name of those folders; every document of the list is
-    in the corner order; every added image has a scene_photo and a document_photo in provenance.jsonl, both
-    among the real images of train.txt.
+    excluded.tsv, no image with the bytes of one of the other lists or twice, no copy of an image whose copies
+    have labels more than one pixel at 224 apart; every name is a row of the folders of train.txt or of those
+    folders, every added name a row of those folders or a real image of the dataset's train/val folders whose
+    group has no member in val.txt, control.txt or test_clean.txt (variant_control_halo.py); every document of
+    the list is in the corner order; every added image of those folders has a scene_photo and a document_photo
+    in provenance.jsonl, both among the real images of train.txt; where its provenance also names the photo the
+    old generator cited (scene_photo_original, document_photo_original), that photo is a real image of the
+    dataset's train/val folders with the bytes (SHA-1) and the label (is_negative, the 8 corners exactly) of
+    scene_photo / document_photo, and is neither in the halo of the control, nor in excluded.tsv, nor in a group
+    with a member in val.txt, control.txt or test_clean.txt.
 
     python splits/check_v2_1.py <dataset_dir> <extra_dir> [--twice <scratch_dir>] [--variant <list> ...]
 """
@@ -287,9 +293,17 @@ def main():
         if outside:
             problem(f"{v}: names outside {'/'.join(sorted(allowed))}", outside)
         added = listed - set(lists["train"])
-        if added - variant_rows:
-            problem(f"{v}: added names that are not rows of {'/'.join(variant_folders) or 'a variant folder'} of {args.extra}",
-                    added - variant_rows)
+        # real images of the dataset's train/val folders (e.g. the halo of the control, variant_control_halo.py)
+        added_real = {n for n in added - variant_rows if folder_of.get(n) in ("train", "val") and n not in old_synthetic}
+        if added - variant_rows - added_real:
+            problem(f"{v}: added names that are neither rows of {'/'.join(variant_folders) or 'a variant folder'} of {args.extra} "
+                    f"nor real images of the dataset's train/val folders", added - variant_rows - added_real)
+        kept_apart = {group[n] for k in ("val", "control", "test_clean") for n in lists[k] if n in group}
+        near = [n for n in added_real if group[n] in kept_apart]
+        if near:
+            problem(f"{v}: added real images whose group touches val.txt, control.txt or test_clean.txt", near)
+        if listed & conflict:
+            problem(f"{v}: copies with different labels", listed & conflict)
         same = [f"{n} = {k}.txt" for n in listed if n in sha and sha[n] in other_sha for k in [other_sha[sha[n]]]]
         if same:
             problem(f"{v}: images with the bytes of an image of another list", same)
@@ -307,6 +321,21 @@ def main():
                    if vprov[n].get(k) and vprov[n][k] not in train_real]
         if outside:
             problem(f"{v}: added images with a source outside the real images of train.txt", outside)
+        # the names the old generator cited, when the source is another copy of them (*_photo_original)
+        originals = [(n, k, vprov[n][f"{k}_original"]) for n in new for k in ("scene_photo", "document_photo")
+                     if vprov[n].get(f"{k}_original")]
+
+        def copy_of(o, s):
+            return (folder_of.get(o) in ("train", "val") and o not in old_synthetic and s in sha and sha[o] == sha[s]
+                    and neg[o] == neg[s] and np.array_equal(xy[o], xy[s], equal_nan=True))
+        not_copy = [f"{n} <- {o}" for n, k, o in originals if not copy_of(o, vprov[n].get(k))]
+        if not_copy:
+            problem(f"{v}: added images whose *_photo_original is not a real photo with the bytes and the label of its *_photo",
+                    not_copy)
+        apart = [f"{n} <- {o}" for n, k, o in originals if o in control_halo or o in excluded or group.get(o) in kept_apart]
+        if apart:
+            problem(f"{v}: added images whose *_photo_original is in the halo of the control, in excluded.tsv or in a group "
+                    f"that touches val.txt, control.txt or test_clean.txt", apart)
 
     # ---------------------------------------------------------------- the same lists from a second and third run
     if args.twice:

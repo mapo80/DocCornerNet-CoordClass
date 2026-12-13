@@ -1,9 +1,13 @@
-"""Tests of old_synthetic.py: selection of the candidates, corner order of v2.1, context box, sheets.
+"""Tests of old_synthetic.py: selection of the candidates (sources resolved to their canonical photo of train.txt by
+identical bytes and label, area recomputed from the corners), corner order of v2.1, pack, context box, sheets.
+Temporary folders go under $SYNTH_TEST_TMP when it is set.
 
     python -m unittest discover -s synth/tests -p 'test_old_synthetic.py'
 """
+import gzip
 import io
 import json
+import math
 import os
 import sys
 import tempfile
@@ -39,25 +43,162 @@ def check_v2_1_order_ok(gt):
     return int(np.argmin(q.sum(1))) == 0 and area2 > 0
 
 
-class Selection(unittest.TestCase):
-    def prov(self, name, split="train", label="synthetic_exact", area=0.05, scene="a.jpg", doc="b.jpg"):
-        return {"split": split, "filename": name, "label": label, "area": area, "scene_photo": scene, "document_photo": doc}
+def tmpdir():
+    return tempfile.TemporaryDirectory(dir=os.environ.get("SYNTH_TEST_TMP"))
 
-    def test_rules(self):
-        train = {"a.jpg", "b.jpg"}
-        rows = [
-            self.prov("synthdoc_000003.jpg"),                                  # yes
-            self.prov("synthdoc_000001.jpg", area=0.0999),                     # yes
-            self.prov("synthdoc_000002.jpg", area=0.10),                       # area not < 0.10
-            self.prov("synthdoc_000004.jpg", split="val_synth"),               # not the train folder
-            self.prov("synthempty_000005.jpg", label="synthetic_none"),        # no document
-            self.prov("synthdoc_000006.jpg", scene="c.jpg"),                   # scene not in train.txt
-            self.prov("synthdoc_000007.jpg", doc="c.jpg"),                     # document not in train.txt
-            self.prov("realdoc_000008.jpg"),                                   # not synthetic
-            {"split": "train", "filename": "synthdoc_000009.jpg", "label": "synthetic_exact", "area": 0.05},  # no sources
-        ]
-        got = [r["filename"] for r in osy.select_candidates(rows, train)]
-        self.assertEqual(got, ["synthdoc_000001.jpg", "synthdoc_000003.jpg"])  # sorted by name
+
+def square(area, x0=0.1, y0=0.1):
+    """A square document of the given area (fraction of the frame), in the convention."""
+    s = math.sqrt(area)
+    return flat((x0, y0), (x0 + s, y0), (x0 + s, y0 + s), (x0, y0 + s))
+
+
+def build_world(root, reals, synths, lists, groups, halo=()):
+    """A dataset (folders train/val/test, provenance.jsonl), an extra folder with no synthetic of its own, the lists
+    of v2.1 and the relations, under root. reals: [(folder, name, bytes, gt)]; synths: [(name, bytes, gt,
+    provenance area, scene_photo, document_photo, label)] in the dataset's train folder; lists: {list: [names]}
+    (missing lists are empty); groups: {real name: group}; halo: [(a, b)]. Returns {dataset, extra, splits,
+    relations}."""
+    p = {k: os.path.join(root, k) for k in ("dataset", "extra", "splits", "relations")}
+    for d in p.values():
+        os.makedirs(d)
+    by_folder = {}
+    for folder, name, data, gt in reals:
+        by_folder.setdefault(folder, []).append(dict(filename=name, neg=gt is None, bytes=data, gt=gt))
+    for name, data, gt, _, _, _, _ in synths:
+        by_folder.setdefault("train", []).append(dict(filename=name, neg=gt is None, bytes=data, gt=gt))
+    for folder, rows in by_folder.items():
+        os.makedirs(os.path.join(p["dataset"], folder))
+        write_shard(os.path.join(p["dataset"], folder, "data-00000.parquet"), rows)
+    with open(os.path.join(p["dataset"], "provenance.jsonl"), "w") as f:
+        for folder, name, _, gt in reals:
+            f.write(json.dumps({"split": folder, "filename": name, "label": "original" if gt else "original_none"}) + "\n")
+        for name, _, _, area, scene, doc, label in synths:
+            f.write(json.dumps({"split": "train", "filename": name, "label": label, "area": area, "scene_photo": scene,
+                                "scene_source": "x", "document_photo": doc, "document_source": "y"}) + "\n")
+    for k in osy.LISTS:
+        with open(os.path.join(p["splits"], f"{k}.txt"), "w") as f:
+            f.write("".join(n + "\n" for n in lists.get(k, [])))
+    with open(os.path.join(p["splits"], "excluded.tsv"), "w") as f:
+        f.write("filename\treason\n" + "".join(f"{n}\tsome reason\n" for n in lists.get("excluded", [])))
+    folder_of = {name: folder for folder, name, _, _ in reals}
+    with open(os.path.join(p["relations"], "groups.tsv"), "w") as f:
+        f.write("split\tfilename\tgroup\tgroup_size\n")
+        for n, g in groups.items():
+            f.write(f"{folder_of[n]}\t{n}\t{g}\t{sum(v == g for v in groups.values())}\n")
+    with gzip.open(os.path.join(p["relations"], "halo.tsv.gz"), "wt") as f:
+        f.write("filename_a\tfilename_b\n" + "".join(f"{a}\t{b}\n" for a, b in halo))
+    return p
+
+
+def candidates(paths, out):
+    osy.main(["candidates", "--dataset", paths["dataset"], "--extra", paths["extra"], "--splits", paths["splits"],
+              "--relations", paths["relations"], "--out", out])
+    with open(out) as f:
+        return [json.loads(x) for x in f]
+
+
+class Rules(unittest.TestCase):
+    """Which small synthetics of the old generator are taken back, and from which canonical sources."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tmpdir()
+        img = lambda k: jpeg(64, 48, (k * 23 % 255, k * 41 % 255, 120))  # noqa: E731  distinct bytes per k
+        lab = square(0.3, 0.2, 0.2)
+        other = square(0.3, 0.21, 0.2)                                  # one coordinate apart
+        reals = [("train", "s.jpg", img(1), lab), ("train", "d.jpg", img(2), lab),
+                 ("train", "canon.jpg", img(3), lab), ("train", "copy.jpg", img(3), lab),          # same bytes, same label
+                 ("train", "canon2.jpg", img(4), lab), ("train", "relabel.jpg", img(4), other),    # same bytes, other label
+                 ("train", "canon3.jpg", img(5), lab), ("val", "nearval.jpg", img(5), lab),        # same bytes, group in val
+                 ("val", "v.jpg", img(6), lab),
+                 ("train", "canon4.jpg", img(7), lab), ("train", "halo.jpg", img(7), lab),        # same bytes, halo of control
+                 ("train", "c.jpg", img(8), lab),
+                 ("train", "lone.jpg", img(9), lab),                                              # no copy in train.txt
+                 ("test", "t.jpg", img(10), lab)]
+        cls.v_bytes = img(6)
+        syn = lambda i, scene, doc, area=0.05, prov_area=None, data=None: (  # noqa: E731
+            f"synthdoc_{i:06d}.jpg", data or img(100 + i), square(area), area if prov_area is None else prov_area,
+            scene, doc, "synthetic_exact")
+        synths = [syn(1, "s.jpg", "d.jpg"),
+                  syn(2, "copy.jpg", "d.jpg", area=0.03),
+                  syn(3, "s.jpg", "relabel.jpg"),
+                  syn(4, "nearval.jpg", "d.jpg"),
+                  syn(5, "halo.jpg", "d.jpg"),
+                  syn(6, "lone.jpg", "d.jpg"),
+                  syn(7, "s.jpg", "d.jpg", area=0.09996, prov_area=0.1),     # the rounded area hid it
+                  syn(8, "s.jpg", "d.jpg", area=0.12, prov_area=0.05),       # the provenance says small, the corners not
+                  syn(9, "s.jpg", "d.jpg", data=cls.v_bytes),                # the bytes of an image of val.txt
+                  syn(10, "s.jpg", "copy.jpg"),
+                  syn(11, "copy.jpg", "d.jpg", data=img(102))]               # the bytes of synthdoc_000002
+        lists = {"train": ["s.jpg", "d.jpg", "canon.jpg", "canon2.jpg", "canon3.jpg", "canon4.jpg"], "val": ["v.jpg"],
+                 "control": ["c.jpg"], "test_clean": ["t.jpg"]}
+        groups = {"s.jpg": 1, "d.jpg": 2, "canon.jpg": 3, "copy.jpg": 3, "canon2.jpg": 4, "relabel.jpg": 4,
+                  "canon3.jpg": 5, "nearval.jpg": 6, "v.jpg": 6, "canon4.jpg": 7, "halo.jpg": 8, "c.jpg": 9,
+                  "lone.jpg": 10, "t.jpg": 11}
+        cls.paths = build_world(cls.tmp.name, reals, synths, lists, groups, halo=[("c.jpg", "halo.jpg")])
+        cls.lines = candidates(cls.paths, os.path.join(cls.tmp.name, "candidati.jsonl"))
+        cls.by_name = {x["filename"]: x for x in cls.lines}
+        sources = osy.load_sources(cls.paths["dataset"], cls.paths["extra"], cls.paths["splits"], cls.paths["relations"])
+        cls.selected, cls.left = osy.select_candidates(osy.read_provenance(os.path.join(cls.paths["dataset"],
+                                                                                        "provenance.jsonl")), sources)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_selected(self):
+        self.assertEqual([x["filename"] for x in self.lines],
+                         [f"synthdoc_{i:06d}.jpg" for i in (1, 2, 7, 10)])
+        self.assertEqual([x["filename"] for x in self.selected], [x["filename"] for x in self.lines])
+
+    def test_source_in_train_by_name(self):
+        x = self.by_name["synthdoc_000001.jpg"]
+        self.assertEqual((x["scene_photo"], x["document_photo"]), ("s.jpg", "d.jpg"))
+        self.assertNotIn("scene_photo_original", x)
+        self.assertNotIn("document_photo_original", x)
+
+    def test_source_taken_back_by_identical_bytes_and_label(self):
+        x = self.by_name["synthdoc_000002.jpg"]
+        self.assertEqual((x["scene_photo"], x["scene_photo_original"]), ("canon.jpg", "copy.jpg"))
+        self.assertEqual(x["document_photo"], "d.jpg")
+        self.assertNotIn("document_photo_original", x)
+        y = self.by_name["synthdoc_000010.jpg"]
+        self.assertEqual((y["document_photo"], y["document_photo_original"]), ("canon.jpg", "copy.jpg"))
+        self.assertNotIn("scene_photo_original", y)
+
+    def test_same_bytes_other_label_is_left_out(self):
+        self.assertIn("synthdoc_000003.jpg", self.left)
+        self.assertIn("another label", self.left["synthdoc_000003.jpg"])
+
+    def test_source_whose_group_touches_val_is_left_out(self):
+        self.assertIn("synthdoc_000004.jpg", self.left)
+        self.assertIn("val.txt", self.left["synthdoc_000004.jpg"])
+
+    def test_source_in_the_halo_of_the_control_is_left_out(self):
+        self.assertIn("halo of the control", self.left["synthdoc_000005.jpg"])
+
+    def test_source_with_no_copy_in_train_is_left_out(self):
+        self.assertIn("no copy", self.left["synthdoc_000006.jpg"])
+
+    def test_area_recomputed_from_the_corners(self):
+        x = self.by_name["synthdoc_000007.jpg"]                 # provenance 0.1, corners 0.09996: small
+        self.assertLess(x["area"], 0.10)
+        self.assertAlmostEqual(x["area"], 0.09996, places=5)
+        self.assertAlmostEqual(self.by_name["synthdoc_000002.jpg"]["area"], 0.03, places=5)
+        self.assertNotIn("synthdoc_000008.jpg", self.by_name)     # provenance 0.05, corners 0.12: not small
+        self.assertNotIn("synthdoc_000008.jpg", self.left)        # not a candidate at all
+
+    def test_synthetic_with_the_bytes_of_another_list_is_left_out(self):
+        self.assertIn("val.txt", self.left["synthdoc_000009.jpg"])
+
+    def test_synthetic_with_the_bytes_of_another_candidate_is_left_out(self):
+        self.assertIn("another candidate", self.left["synthdoc_000011.jpg"])
+
+    def test_every_small_one_is_selected_or_has_a_reason(self):
+        small = {f"synthdoc_{i:06d}.jpg" for i in range(1, 12)} - {"synthdoc_000008.jpg"}
+        self.assertEqual({x["filename"] for x in self.selected} | set(self.left), small)
+        self.assertFalse({x["filename"] for x in self.selected} & set(self.left))
 
 
 class Order(unittest.TestCase):
@@ -153,51 +294,56 @@ def jpeg(w, h, color):
     return buf.getvalue()
 
 
+# A small quadrilateral in the convention (CANON scaled down: area about 0.04) and the same anticlockwise.
+SMALL = [v * 0.4 for v in CANON]
+SMALL_ANTI = flat(*[tuple(SMALL[2 * k:2 * k + 2]) for k in (0, 3, 2, 1)])
+
+
+def simple_world(root, n, gt_of, area_of=lambda i: None, extra_reals=(), source_of=None):
+    """n synthetics synthdoc_000000.jpg... with sources s<i>.jpg, d<i>.jpg (real, in train.txt), corners gt_of(i)."""
+    reals = [("train", f"{p}{i}.jpg", jpeg(40 + i, 30, (i * 7 % 255, 10 if p == "s" else 200, 30)), CANON)
+             for i in range(n) for p in ("s", "d")] + list(extra_reals)
+    synths = [(f"synthdoc_{i:06d}.jpg", jpeg(200 + i, 150, (i * 9 % 255, 90, 90)), gt_of(i), area_of(i) or 0.05,
+               *(source_of(i) if source_of else (f"s{i}.jpg", f"d{i}.jpg")), "synthetic_exact") for i in range(n)]
+    train = [f"{p}{i}.jpg" for i in range(n) for p in ("s", "d")]
+    groups = {name: k for k, (_, name, _, _) in enumerate(reals)}
+    for _, name, data, gt in extra_reals:                        # a copy is in the group of its canonical
+        canon = next(r[1] for r in reals if r[2] == data and r[1] in train)
+        groups[name] = groups[canon]
+    return build_world(root, reals, synths, {"train": train}, groups), synths
+
+
 class EndToEnd(unittest.TestCase):
-    def test_candidates_and_sheets(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ds = os.path.join(tmp, "ds")
-            os.makedirs(os.path.join(ds, "train"))
-            anti = flat(TL, BL, BR, TR)
+    def test_candidates_pack_and_sheets(self):
+        with tmpdir() as tmp:
+            # 14 synthetics, every fifth anticlockwise, the last not small by its corners
+            paths, _ = simple_world(tmp, 14, lambda i: square(0.2) if i == 13 else SMALL_ANTI if i % 5 == 0 else SMALL)
             q32 = lambda g: [float(np.float32(v)) for v in g]  # noqa: E731  (the parquet stores float32)
-            rows = [dict(filename=f"synthdoc_{i:06d}.jpg", neg=False, bytes=jpeg(200, 150, (i * 9 % 255, 90, 90)),
-                         gt=anti if i % 5 == 0 else CANON) for i in range(14)]
-            rows.append(dict(filename="real_000001.jpg", neg=False, bytes=jpeg(50, 50, (0, 0, 0)), gt=CANON))
-            write_shard(os.path.join(ds, "train", "data-00000.parquet"), rows[:7])
-            write_shard(os.path.join(ds, "train", "data-00001.parquet"), rows[7:])
-            with open(os.path.join(ds, "provenance.jsonl"), "w") as f:
-                for i in range(14):
-                    f.write(json.dumps({"split": "train", "filename": f"synthdoc_{i:06d}.jpg", "label": "synthetic_exact",
-                                        "area": 0.05 if i != 13 else 0.2, "scene_photo": "s.jpg",
-                                        "document_photo": "d.jpg"}) + "\n")
-            train = os.path.join(tmp, "train.txt")
-            with open(train, "w") as f:
-                f.write("s.jpg\nd.jpg\n")
             out = os.path.join(tmp, "o", "candidati.jsonl")
-            osy.main(["candidates", "--dataset", ds, "--train_list", train, "--out", out])
-            with open(out) as f:
-                lines = [json.loads(x) for x in f]
+            lines = candidates(paths, out)
             self.assertEqual([x["filename"] for x in lines], [f"synthdoc_{i:06d}.jpg" for i in range(13)])
             self.assertEqual([x["riordinato"] for x in lines], [i % 5 == 0 for i in range(13)])
             for x in lines:
-                self.assertEqual(x["gt_corretto"], q32(CANON))
-                self.assertEqual(x["gt_originale"], q32(anti if x["riordinato"] else CANON))
+                self.assertEqual(x["gt_corretto"], q32(SMALL))
+                self.assertEqual(x["gt_originale"], q32(SMALL_ANTI if x["riordinato"] else SMALL))
                 self.assertEqual(set(x), {"filename", "area", "scene_photo", "document_photo", "gt_originale",
                                           "gt_corretto", "riordinato"})
 
+            folder = os.path.join(tmp, "extra", "train_oldsynth2")
+            osy.main(["pack", "--dataset", paths["dataset"], "--candidates", out, "--out", folder])
             sheets = os.path.join(tmp, "o", "fogli")
-            osy.main(["sheets", "--dataset", ds, "--candidates", out, "--out_dir", sheets])
+            osy.main(["sheets", "--folder", folder, "--out_dir", sheets])
             with open(os.path.join(sheets, "indice.json")) as f:
                 index = json.load(f)
             self.assertEqual(list(index), ["foglio_001", "foglio_002"])
-            self.assertEqual(len(index["foglio_001"]), 12)
-            self.assertEqual(index["foglio_002"], ["synthdoc_000012.jpg"])
-            img = Image.open(os.path.join(sheets, "foglio_001.jpg"))
-            self.assertLessEqual(max(img.size), 2200)
-            self.assertEqual(img.format, "JPEG")
+            self.assertEqual(index["foglio_001"], [f"trainoldsynthdoc_{i:06d}.jpg" for i in range(12)])
+            self.assertEqual(index["foglio_002"], ["trainoldsynthdoc_000012.jpg"])   # the names of the packed rows
+            with Image.open(os.path.join(sheets, "foglio_001.jpg")) as img:
+                self.assertLessEqual(max(img.size), 2200)
+                self.assertEqual(img.format, "JPEG")
 
     def test_missing_row_is_an_error(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tmpdir() as tmp:
             write_shard(os.path.join(tmp, "data-00000.parquet"),
                         [dict(filename="a.jpg", neg=False, bytes=jpeg(10, 10, (0, 0, 0)), gt=CANON)])
             with self.assertRaises(ValueError):
@@ -205,85 +351,106 @@ class EndToEnd(unittest.TestCase):
 
 
 class PackAndLists(unittest.TestCase):
-    """pack: the folder of extra data with every candidate; lists: the variant lists of the kept ones and of all."""
+    """pack: the folder of extra data with the candidates not packed yet; lists: the variant lists of a reviewed
+    folder (verdicts in its provenance, as train_oldsynth)."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tmpdir()
         tmp = self.tmp.name
-        self.ds = os.path.join(tmp, "ds")
-        os.makedirs(os.path.join(self.ds, "train"))
-        anti = flat(TL, BL, BR, TR)
-        self.rows = [dict(filename=f"synthdoc_{i:06d}.jpg", neg=False, bytes=jpeg(120 + i, 90, (i * 17 % 255, 60, 90)),
-                          gt=anti if i % 3 == 0 else CANON) for i in range(7)]
-        self.rows.append(dict(filename="real_000001.jpg", neg=False, bytes=jpeg(50, 50, (0, 0, 0)), gt=CANON))
-        write_shard(os.path.join(self.ds, "train", "data-00000.parquet"), self.rows[:4])
-        write_shard(os.path.join(self.ds, "train", "data-00001.parquet"), self.rows[4:])
-        with open(os.path.join(self.ds, "provenance.jsonl"), "w") as f:
-            for i in range(7):
-                f.write(json.dumps({"split": "train", "filename": f"synthdoc_{i:06d}.jpg", "label": "synthetic_exact",
-                                    "area": 0.01 * (i + 1), "scene_photo": f"s{i}.jpg", "document_photo": f"d{i}.jpg"}) + "\n")
-        train = os.path.join(tmp, "train.txt")
-        with open(train, "w") as f:
-            f.write("".join(f"s{i}.jpg\nd{i}.jpg\n" for i in range(7)))
+        # synthdoc_000007 has a scene that is a copy (same bytes, same label) of s0.jpg, not in train.txt
+        s0 = jpeg(40, 30, (0, 10, 30))
+        self.paths, self.synths = simple_world(
+            tmp, 8, lambda i: SMALL_ANTI if i % 3 == 0 else SMALL, area_of=lambda i: 0.01 * (i + 1),
+            extra_reals=[("train", "s0copy.jpg", s0, CANON)],
+            source_of=lambda i: ("s0copy.jpg" if i == 7 else f"s{i}.jpg", f"d{i}.jpg"))
+        self.ds = self.paths["dataset"]
         self.cand = os.path.join(tmp, "candidati.jsonl")
-        osy.main(["candidates", "--dataset", self.ds, "--train_list", train, "--out", self.cand])
-        self.verdicts = os.path.join(tmp, "verdetti.json")
-        self.verdict = {f"synthdoc_{i:06d}.jpg": {"foglio": 1, "n": i + 1, "verdetto": "tieni" if i % 2 else "scarta",
-                                                  "motivo": "" if i % 2 else "sfondo finto"} for i in range(7)}
-        with open(self.verdicts, "w") as f:
-            json.dump(self.verdict, f)
-        self.out = os.path.join(tmp, "extra", "train_oldsynth")
+        self.lines = candidates(self.paths, self.cand)
+        self.extra = os.path.join(tmp, "extra")
+        self.out = os.path.join(self.extra, "train_oldsynth2")
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def pack(self, **kw):
-        osy.main(["pack", "--dataset", self.ds, "--candidates", kw.get("cand", self.cand),
-                  "--verdicts", kw.get("verdicts", self.verdicts), "--out", kw.get("out", self.out)])
+    def pack(self, cand=None, out=None):
+        osy.main(["pack", "--dataset", self.ds, "--candidates", cand or self.cand, "--out", out or self.out])
+
+    def read_folder(self, folder):
+        shards = sorted(f for f in os.listdir(folder) if f.endswith(".parquet"))
+        got = []
+        for s in shards:
+            got += pq.ParquetFile(os.path.join(folder, s)).read().to_pylist()
+        with open(os.path.join(folder, "provenance.jsonl")) as f:
+            prov = [json.loads(x) for x in f]
+        with open(os.path.join(folder, "names.txt")) as f:
+            names = f.read()
+        return shards, got, prov, names
+
+    def write_candidates(self, path, lines):
+        with open(path, "w") as f:
+            f.writelines(json.dumps(x) + "\n" for x in lines)
 
     def test_pack(self):
         shard_bytes = osy.SHARD_BYTES
-        osy.SHARD_BYTES = 2 * sum(len(r["bytes"]) for r in self.rows[:7]) // 7   # about 2 images per shard
+        osy.SHARD_BYTES = sum(len(s[1]) for s in self.synths) // 4 + 1                   # 4 shards of about 2 images
         try:
             self.pack()
         finally:
             osy.SHARD_BYTES = shard_bytes
-        shards = sorted(f for f in os.listdir(self.out) if f.endswith(".parquet"))
+        shards, got, prov, names_txt = self.read_folder(self.out)
         self.assertEqual(shards, [f"data-{k:05d}.parquet" for k in range(4)])
         ref = pq.read_schema(os.path.join(self.ds, "train", "data-00000.parquet"))
         sizes = []
-        got = []
         for s in shards:
             pf = pq.ParquetFile(os.path.join(self.out, s))
             self.assertTrue(pf.schema_arrow.equals(ref, check_metadata=True))
             self.assertEqual(pf.metadata.num_row_groups, 1)
             sizes.append(pf.metadata.num_rows)
-            got += pf.read().to_pylist()
         self.assertLessEqual(max(sizes) - min(sizes), 1)                     # rows spread evenly over the shards
-        names = [f"trainoldsynthdoc_{i:06d}.jpg" for i in range(7)]
+        names = [f"trainoldsynthdoc_{i:06d}.jpg" for i in range(8)]
         self.assertEqual([r["filename"] for r in got], names)
-        dataset_names = {r["filename"] for r in self.rows}
-        self.assertFalse(dataset_names & set(names))                         # no name is also a row of the dataset
-        with open(self.cand) as f:
-            cand = [json.loads(x) for x in f]
-        for r, c, src in zip(got, cand, self.rows):
-            self.assertEqual(r["image"]["bytes"], src["bytes"])               # the very bytes of the dataset
+        for r, c, src in zip(got, self.lines, self.synths):
+            self.assertEqual(r["image"]["bytes"], src[1])                     # the very bytes of the dataset
             self.assertEqual(r["image"]["path"], r["filename"])
             self.assertFalse(r["is_negative"])
             self.assertEqual([r[k] for k in osy.CORNER_COLUMNS], c["gt_corretto"])
             self.assertTrue(osy.in_convention([r[k] for k in osy.CORNER_COLUMNS]))
-        with open(os.path.join(self.out, "names.txt")) as f:
-            self.assertEqual(f.read(), "".join(n + "\n" for n in names))
-        with open(os.path.join(self.out, "provenance.jsonl")) as f:
-            prov = [json.loads(x) for x in f]
+        self.assertEqual(names_txt, "".join(n + "\n" for n in names))
         self.assertEqual([p["filename"] for p in prov], names)
-        for p, c in zip(prov, cand):
-            v = self.verdict[c["filename"]]
-            self.assertEqual(p, {"split": "train_oldsynth", "filename": p["filename"], "dataset_filename": c["filename"],
-                                 "label": "synthetic_exact", "scene_photo": c["scene_photo"],
-                                 "document_photo": c["document_photo"], "area": c["area"], "riordinato": c["riordinato"],
-                                 "verdetto": v["verdetto"], "motivo": v["motivo"]})
+        for i, (p, c) in enumerate(zip(prov, self.lines)):
+            expected = {"split": "train_oldsynth2", "filename": names[i], "dataset_filename": c["filename"],
+                        "label": "synthetic_exact", "scene_photo": f"s{i}.jpg", "document_photo": f"d{i}.jpg",
+                        "area": c["area"], "riordinato": c["riordinato"]}
+            if i == 7:                                                       # the canonical name, and the one cited
+                expected["scene_photo_original"] = "s0copy.jpg"
+                expected["scene_photo"] = "s0.jpg"
+            self.assertEqual(p, expected)                                    # no verdict: the review comes later
+            self.assertAlmostEqual(p["area"], osy.quad_area(c["gt_corretto"]), places=12)
         self.assertEqual(sum(p["riordinato"] for p in prov), 3)
+
+    def test_pack_leaves_out_what_another_folder_holds(self):
+        first = os.path.join(self.tmp.name, "first.jsonl")
+        self.write_candidates(first, self.lines[:3])
+        self.pack(cand=first, out=os.path.join(self.extra, "train_oldsynth"))
+        self.pack()
+        _, got, prov, _ = self.read_folder(self.out)
+        self.assertEqual([r["filename"] for r in got], [f"trainoldsynthdoc_{i:06d}.jpg" for i in range(3, 8)])
+        self.assertEqual([p["dataset_filename"] for p in prov], [c["filename"] for c in self.lines[3:]])
+
+    def test_pack_refuses_a_folder_that_holds_another_content(self):
+        first = os.path.join(self.tmp.name, "first.jsonl")
+        self.write_candidates(first, self.lines[:3])
+        self.pack(cand=first, out=os.path.join(self.extra, "train_oldsynth"))
+        moved = [dict(c) for c in self.lines]
+        moved[1]["gt_corretto"] = [v + 0.001 for v in moved[1]["gt_corretto"]]   # still in the convention
+        other_source = [dict(c) for c in self.lines]
+        other_source[2]["document_photo"] = "d5.jpg"
+        for k, lines in enumerate((moved, other_source)):
+            path = os.path.join(self.tmp.name, f"changed{k}.jsonl")
+            self.write_candidates(path, lines)
+            with self.assertRaises(SystemExit):
+                self.pack(cand=path)
+            self.assertFalse(os.path.exists(self.out))
 
     def test_pack_refuses(self):
         os.makedirs(self.out)
@@ -291,19 +458,27 @@ class PackAndLists(unittest.TestCase):
             f.write("x")
         with self.assertRaises(SystemExit):                                   # not an empty folder
             self.pack()
-        out = os.path.join(self.tmp.name, "other")
-        for bad in ({k: v for k, v in list(self.verdict.items())[1:]},       # a candidate with no verdict
-                    {**self.verdict, "synthdoc_000099.jpg": {"verdetto": "tieni", "motivo": ""}},   # a verdict of no candidate
-                    {**self.verdict, "synthdoc_000001.jpg": {"verdetto": "forse", "motivo": ""}}):  # neither tieni nor scarta
-            path = os.path.join(self.tmp.name, "bad.json")
-            with open(path, "w") as f:
-                json.dump(bad, f)
-            with self.assertRaises(SystemExit):
-                self.pack(verdicts=path, out=out)
-            self.assertFalse(os.path.exists(out))
+        bad = [dict(c) for c in self.lines]
+        bad[0]["gt_corretto"] = bad[0]["gt_originale"] = flat(*[tuple(SMALL[2 * k:2 * k + 2]) for k in (1, 2, 3, 0)])
+        path = os.path.join(self.tmp.name, "bad.jsonl")
+        self.write_candidates(path, bad)
+        out = os.path.join(self.extra, "other")
+        with self.assertRaises(SystemExit):                                   # corners not in the convention
+            self.pack(cand=path, out=out)
+        self.assertFalse(os.path.exists(out))
+
+    def reviewed(self):
+        """The folder packed, with the verdicts of a review in its provenance (as train_oldsynth was packed)."""
+        self.pack()
+        path = os.path.join(self.out, "provenance.jsonl")
+        with open(path) as f:
+            prov = [json.loads(x) for x in f]
+        with open(path, "w") as f:
+            for i, p in enumerate(prov):
+                f.write(json.dumps({**p, "verdetto": "tieni" if i % 2 else "scarta", "motivo": ""}) + "\n")
 
     def test_lists(self):
-        self.pack()
+        self.reviewed()
         variants = os.path.join(self.tmp.name, "variants")
         os.makedirs(variants)
         base = os.path.join(variants, "train_subst.txt")
@@ -315,11 +490,11 @@ class PackAndLists(unittest.TestCase):
         with open(os.path.join(variants, "train_subst_oldsynth_tutti.txt")) as f:
             every = f.read()
         head = "b.jpg\na.jpg\ntrainsubstdoc_000000.jpg\n"
-        self.assertEqual(kept, head + "".join(f"trainoldsynthdoc_{i:06d}.jpg\n" for i in (1, 3, 5)))
-        self.assertEqual(every, head + "".join(f"trainoldsynthdoc_{i:06d}.jpg\n" for i in range(7)))
+        self.assertEqual(kept, head + "".join(f"trainoldsynthdoc_{i:06d}.jpg\n" for i in (1, 3, 5, 7)))
+        self.assertEqual(every, head + "".join(f"trainoldsynthdoc_{i:06d}.jpg\n" for i in range(8)))
 
     def test_lists_refuse_a_name_already_in_the_base(self):
-        self.pack()
+        self.reviewed()
         base = os.path.join(self.tmp.name, "train_subst.txt")
         with open(base, "w") as f:
             f.write("a.jpg\ntrainoldsynthdoc_000003.jpg\n")
