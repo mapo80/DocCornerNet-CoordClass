@@ -4,7 +4,8 @@
 #   bash export_recipe.sh <run_dir> [dataset_dir]
 #
 #   <run_dir>: the folder of a run (config.json and best_model.weights.h5, as train_recipe.sh writes them). The
-#   model is the one its config.json describes (score_pool included; a config.json without it: avg).
+#   model is the one its config.json describes (score_pool included; a config.json without it: avg), without the
+#   mask branch of a run trained with aux_mask (loaded with the weights, not exported).
 #   [dataset_dir]: DocCornerDataset (parquet split folders); default: hf_dataset of <run_dir>/config.json.
 #   Writes <run_dir>/<experiment_name>_int8_simcc_app.tflite, and stops if that file exists. PYTHON (default
 #   python) is the interpreter, with TensorFlow.
@@ -21,7 +22,7 @@
 # file of that run, v2_recipe_224_r2_int8_simcc.tflite (c5222083...), is the same export without --static_batch
 # and with --global_pool_impl dwconv_full: batch dynamic, 135 operators, not what the application loads.
 set -euo pipefail
-[ $# -ge 1 ] || { sed -n '2,21p' "$0"; exit 1; }
+[ $# -ge 1 ] || { sed -n '2,23p' "$0"; exit 1; }
 RUN=$1
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY=${PYTHON:-python}

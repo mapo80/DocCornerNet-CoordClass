@@ -1123,6 +1123,57 @@ from losses import edge_exact_targets, gaussian_1d_targets
 from metrics import ValidationMetrics
 from dataset import tf_augment_batch
 
+# --aux_mask: weight of the loss of the document mask in the total loss. The first value tried, not a tuned one.
+AUX_MASK_WEIGHT = 0.10
+
+
+def aux_mask_target(coords, size):
+    """
+    --aux_mask: the cells of a size x size grid over the frame whose centre ((i + 0.5) / size) is inside the label
+    quadrilateral, as 0/1 float32 [B, size, size] (rows: y; columns: x). coords: [B, 8] corners in [0, 1].
+    Inside a convex quadrilateral: the cross products of its four edges with the centre have one sign, whichever way
+    the corners go round, so neither the first corner nor the direction changes the mask; a centre on the border counts
+    as inside. Some cross product must be non-zero: four coincident corners (or all on one line) cover no cell.
+    """
+    p = tf.reshape(tf.cast(coords, tf.float32), [-1, 4, 2])
+    edge = tf.roll(p, -1, axis=1) - p                                          # [B, 4, 2]
+    centres = (tf.range(size, dtype=tf.float32) + 0.5) / float(size)
+    cx, cy = centres[None, None, None, :], centres[None, None, :, None]
+    cross = (edge[..., 0, None, None] * (cy - p[..., 1, None, None])
+             - edge[..., 1, None, None] * (cx - p[..., 0, None, None]))        # [B, 4, size, size]
+    one_way = tf.reduce_all(cross >= 0.0, axis=1) & tf.reduce_any(cross > 0.0, axis=1)
+    other_way = tf.reduce_all(cross <= 0.0, axis=1) & tf.reduce_any(cross < 0.0, axis=1)
+    return tf.cast(one_way | other_way, tf.float32)
+
+
+def aux_mask_loss(mask_logit, coords, has_doc):
+    """
+    --aux_mask: loss of the document mask per sample [B]. mask_logit: [B, S, S, 1]; coords: [B, 8] after the
+    augmentation; has_doc: [B] (a document when over 0.5).
+    Binary cross-entropy of every cell, its target the mask of aux_mask_target. A document: the mean over the cells
+    inside plus the mean over the cells outside, half each, so that a small document weighs as much as the background.
+    A document that covers no cell centre (smaller than a cell, or degenerate) has for target the cell of the centroid of
+    its corners (the mean of the four), and the cells outside are the others; a document that covers every cell has
+    only the mean inside. A scene without a document: the mean over every cell towards 0.
+    """
+    logit = tf.cast(mask_logit, tf.float32)[..., 0]                            # [B, S, S]
+    size = logit.shape[1]
+    inside = aux_mask_target(coords, size)
+    centroid = tf.clip_by_value(tf.floor(tf.reduce_mean(tf.reshape(tf.cast(coords, tf.float32), [-1, 4, 2]), 1) * size),
+                                0.0, size - 1.0)                                # [B, 2]: column (x), row (y)
+    cells = tf.range(size, dtype=tf.float32)
+    centroid_cell = tf.cast((cells[None, :, None] == centroid[:, 1, None, None]) & (cells[None, None, :] == centroid[:, 0, None, None]),
+                            tf.float32)
+    none_inside = tf.reduce_sum(inside, [1, 2]) == 0.0
+    document = tf.cast(has_doc > 0.5, tf.float32)
+    target = tf.where(none_inside[:, None, None], centroid_cell, inside) * document[:, None, None]
+    bce = tf.nn.sigmoid_cross_entropy_with_logits(labels=target, logits=logit)
+    n_in = tf.reduce_sum(target, [1, 2])
+    n_out = float(size * size) - n_in
+    mean_in = tf.reduce_sum(bce * target, [1, 2]) / tf.maximum(n_in, 1.0)
+    mean_out = tf.reduce_sum(bce * (1.0 - target), [1, 2]) / tf.maximum(n_out, 1.0)
+    return (mean_in + mean_out) * tf.where((n_in > 0.0) & (n_out > 0.0), 0.5, 1.0)
+
 
 class Trainer:
     """Efficient trainer with compiled functions and gradient accumulation."""
@@ -1153,6 +1204,8 @@ class Trainer:
         self.w_score = tf.constant(w_score, dtype=tf.float32)
         # --hard_mining_score: the weight of the hard samples applies to the presence loss as well
         self.hard_weight_on_score = False
+        # --aux_mask: the model has the output mask_logit, and the loss its term (AUX_MASK_WEIGHT x aux_mask_loss)
+        self.aux_mask = False
         self.label_smoothing_tf = tf.constant(label_smoothing, dtype=tf.float32)
         self.mixup_alpha_tf = tf.constant(mixup_alpha, dtype=tf.float32)
 
@@ -1242,6 +1295,9 @@ class Trainer:
             sample_weights: Optional per-sample weights [B] for OHEM (default: None, uses uniform weights)
             score_weights: Optional per-sample weights [B] of the presence loss alone (train_fast.py
                 --presence_mining): they replace sample_weights there, whatever hard_weight_on_score says
+
+        Returns total loss, predicted coords, SimCC, coord and presence losses, presence logit, and with aux_mask the
+        loss of the document mask (None without), which the total includes times AUX_MASK_WEIGHT.
         """
         outputs = self.model(images, training=training)
 
@@ -1306,7 +1362,13 @@ class Trainer:
 
         total_loss = self.w_simcc * loss_simcc + self.w_coord * loss_coord + self.w_score * loss_score
 
-        return total_loss, coords_pred, loss_simcc, loss_coord, loss_score, score_logit
+        # --aux_mask: mean over the samples, without the weights of the hard samples
+        loss_mask = None
+        if self.aux_mask:
+            loss_mask = tf.reduce_mean(aux_mask_loss(outputs["mask_logit"], coords_gt, has_doc))
+            total_loss = total_loss + AUX_MASK_WEIGHT * loss_mask
+
+        return total_loss, coords_pred, loss_simcc, loss_coord, loss_score, score_logit, loss_mask
 
     def _batch_metrics(self, coords_pred, coords_gt, has_doc):
         """Compute IoU and corner error for positives in a batch."""
@@ -1388,6 +1450,7 @@ class Trainer:
                 loss_coord,
                 loss_score,
                 _,
+                _,
             ) = self._compute_loss(images, coords_gt, has_doc, training=True)
             if self.use_mixed_precision:
                 if hasattr(self.optimizer, "scale_loss"):
@@ -1412,6 +1475,7 @@ class Trainer:
                 loss_simcc,
                 loss_coord,
                 loss_score,
+                _,
                 _,
             ) = self._compute_loss(images, coords_gt, has_doc, training=True)
             if self.use_mixed_precision:
@@ -1461,6 +1525,7 @@ class Trainer:
                 loss_coord,
                 loss_score,
                 _,
+                _,
             ) = self._compute_loss(images, coords_gt, has_doc, training=True, sample_weights=sample_weights)
             if self.use_mixed_precision:
                 if hasattr(self.optimizer, "scale_loss"):
@@ -1485,6 +1550,7 @@ class Trainer:
                 loss_simcc,
                 loss_coord,
                 loss_score,
+                _,
                 _,
             ) = self._compute_loss(images, coords_gt, has_doc, training=True, sample_weights=sample_weights)
             if self.use_mixed_precision:
@@ -1516,6 +1582,7 @@ class Trainer:
             loss_coord,
             loss_score,
             score_logit,
+            _,
         ) = self._compute_loss(images, coords_gt, has_doc, training=False)
         return coords_pred, score_logit, total_loss, loss_simcc, loss_coord, loss_score
 
@@ -1670,6 +1737,13 @@ def build_parser():
                         help="What the document-presence output reads of C5: avg its mean; avgmax its mean and its max; "
                              "avgmax_fine those and the max of C4 after a 1x1 convolution to 32 channels "
                              "(not avg: only with --score_from c5 and --score_ch 0)")
+    parser.add_argument("--aux_mask", action="store_true",
+                        help="A supervision of training alone: a 1x1 convolution on the FPN level of stride 8 predicts the "
+                             "cells the document covers (the label quadrilateral after the augmentation), and the loss adds "
+                             f"{AUX_MASK_WEIGHT} (AUX_MASK_WEIGHT) times a binary cross-entropy balanced between the cells "
+                             "inside and outside. The inference model and the exports leave the branch out. Not with "
+                             "--mixup_alpha. Temporary option: trained alone against the base; when the experiment decides, "
+                             "the winner becomes the only behaviour and the option is removed")
 
     # Loss
     parser.add_argument("--sigma_px", type=float, default=3.0,
@@ -1750,6 +1824,8 @@ def main():
         parser.error("Cannot specify both --data_root and --hf_dataset")
     if args.output_dir is None:
         parser.error("--output_dir is required for training")
+    if args.aux_mask and args.mixup_alpha > 0:
+        parser.error("--aux_mask with --mixup_alpha: a mixed image has two documents and its mixed corners no mask")
 
     # Auto-detect val_split name for local datasets
     if args.data_root is not None and args.val_split == "validation":
@@ -1845,6 +1921,7 @@ def main():
         score_from=args.score_from,
         score_ch=args.score_ch,
         score_pool=args.score_pool,
+        aux_mask=args.aux_mask,
     )
     print(f"Parameters: {model.count_params():,}", flush=True)
     if args.use_gau:
@@ -1905,6 +1982,7 @@ def main():
         perspective_intensity=args.perspective_intensity
     )
     trainer.hard_weight_on_score = args.hard_mining_score
+    trainer.aux_mask = args.aux_mask
 
     # ========================================================================
     # Warmup (traces the graphs)

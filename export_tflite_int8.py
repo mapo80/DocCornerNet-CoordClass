@@ -553,6 +553,8 @@ def main():
     # Build + load model (avoid downloading backbone weights).
     # NOTE: we load weights into the "standard" model first for compatibility with checkpoints,
     # then copy them into an XNNPACK-friendly variant that avoids EXPAND_DIMS patterns from Conv1D.
+    # A run trained with --aux_mask has the weights of the mask branch too: the training model is built with it to load
+    # them, the export model without it (its weights are those of the other layers, copied by path).
     base_model = create_model(
         backbone=backbone,
         alpha=alpha,
@@ -570,6 +572,7 @@ def main():
         score_from=str(cfg.get("score_from", "c5")),
         score_ch=int(cfg.get("score_ch", 0)),
         score_pool=str(cfg.get("score_pool", "avg")),
+        aux_mask=bool(cfg.get("aux_mask", False)),
     )
     base_model.load_weights(str(weights_path))
     print(f"Loaded weights. Params: {base_model.count_params():,}")

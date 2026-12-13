@@ -145,6 +145,7 @@ RECIPE_VARIABLES = {
     "FIX_GEOMETRY": (["--fix_geometry"], []),
     "FIX_CORNER_ORDER": (["--fix_corner_order"], []),
     "PRESENCE_MINING": (["--presence_mining"], []),
+    "AUX_MASK": (["--aux_mask"], []),
 }
 
 
@@ -160,7 +161,7 @@ def recipe_command(env):
         f.write('#!/bin/sh\nshift 2\nfor a in "$@"; do printf "%s\\n" "$a"; done > "$ARGS_OUT"\n')
     os.chmod(fake, 0o755)
     out = os.path.join(tmp, "args.txt")
-    env = {**{k: v for k, v in os.environ.items() if not k.startswith("FIX_") and k not in ("SMALL_DOC_REPEAT", "PRESENCE_MINING", "SCORE_POOL", "MODEL")}, **env,
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("FIX_") and k not in ("SMALL_DOC_REPEAT", "PRESENCE_MINING", "AUX_MASK", "SCORE_POOL", "MODEL")}, **env,
            "PATH": f"{tmp}:{os.environ['PATH']}", "ARGS_OUT": out, "SPLITS": "original"}
     subprocess.run(["bash", os.path.join(HERE, "train_recipe.sh"), os.path.join(tmp, "ds"), os.path.join(tmp, "out"),
                     "name"], env=env, check=True, capture_output=True)
@@ -170,13 +171,13 @@ def recipe_command(env):
 
 def test_recipe_variables():
     """
-    train_recipe.sh: each FIX_ variable and PRESENCE_MINING =1 changes the command line of train_fast.py by its option
+    train_recipe.sh: each FIX_ variable, PRESENCE_MINING and AUX_MASK =1 changes the command line of train_fast.py by its option
     alone, and the result is accepted by train_fast.py; with no variable (or =0) the command is the recipe as it was,
     with no temporary option. SMALL_DOC_REPEAT=K adds --small_doc_repeat K, =1 nothing. SCORE_POOL=<pooling> adds
     --score_pool <pooling> to the model options; refused with MODEL=slim unless avg.
     """
     base = recipe_command({})
-    assert not [a for a in base if a.startswith("--fix_") or a == "--presence_mining"], f"temporary options in the plain recipe: {base}"
+    assert not [a for a in base if a.startswith("--fix_") or a in ("--presence_mining", "--aux_mask")], f"temporary options in the plain recipe: {base}"
     assert recipe_command({k: "0" for k in RECIPE_VARIABLES}) == base, "a variable set to 0 changed the command"
     parser = F.build_fast_parser()
     for var, (added, removed) in RECIPE_VARIABLES.items():
@@ -723,7 +724,7 @@ def presence_observation(loop, trainer, gt, has_doc):
     weights = []
     for i in range(len(gt)):
         batch = (tf.constant([[float(i)]]), tf.constant(gt[i:i + 1]), tf.constant(has_doc[i:i + 1]))
-        _, _, simcc, _, score, _ = trainer._compute_loss(*batch, training=True)
+        _, _, simcc, _, score, _, _ = trainer._compute_loss(*batch, training=True)
         loop.sums.assign(tf.zeros([loop.N_SUMS]))
         loop.train_core(tf.constant([[i]], tf.int64), *((t,) for t in batch), apply=True, full=True)
         s = loop.sums.numpy()
@@ -786,7 +787,7 @@ def test_d24_presence_mining():
     idx = tf.constant([np.arange(n)], tf.int64)
     images, coords, labels = tf.constant(np.arange(n, dtype=np.float32)[:, None]), tf.constant(gt), tf.constant(has_doc)
     w = off_loop.hard_weights(idx[0])
-    _, _, loss_simcc, loss_coord, _, logit = off_trainer._compute_loss(images, coords, labels, training=True, sample_weights=w)
+    _, _, loss_simcc, loss_coord, _, logit, _ = off_trainer._compute_loss(images, coords, labels, training=True, sample_weights=w)
     bce = tf.nn.sigmoid_cross_entropy_with_logits(labels=labels[:, None], logits=logit)
     score = tf.reduce_sum(bce[:, 0] * w) / tf.cast(tf.shape(bce)[0], tf.float32)
     total = off_trainer.w_simcc * loss_simcc + off_trainer.w_coord * loss_coord + off_trainer.w_score * score

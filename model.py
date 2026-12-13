@@ -968,6 +968,7 @@ def build_doccorner_simcc_v3(
     score_from: str = "c5",
     score_ch: int = 0,
     score_pool: str = "avg",
+    aux_mask: bool = False,
 ):
     """
     Build DocCornerNetV3 model with correct SimCC (MMPose style).
@@ -999,6 +1000,9 @@ def build_doccorner_simcc_v3(
         score_pool: What the presence output reads of C5. 'avg': its mean. 'avgmax': its mean and its max.
             'avgmax_fine': those and the max of C4 (stride 16) after a 1x1 convolution to 32 channels. Only with
             score_from 'c5' and score_ch 0 unless 'avg'.
+        aux_mask: Training only (train_fast.py --aux_mask): one output more, "mask_logit" [B, img_size/8, img_size/8, 1],
+            a 1x1 convolution with bias (aux_mask_conv) on the output of fpn_p3_refine, the logit of the document
+            covering each cell. The inference model (create_inference_model) leaves it out.
 
     Returns:
         Keras Model with outputs dict
@@ -1045,6 +1049,9 @@ def build_doccorner_simcc_v3(
     p4_up = NearestUpsample2x(name="fpn_p4_up")(p4)
     p3 = layers.Add(name="fpn_p3_add")([p3, p4_up])
     p3 = _separable_conv_block(p3, fpn_ch, "fpn_p3_refine")
+    if aux_mask:
+        # Where the document is, read from the level shared by the corner and FPN paths: a target of training alone.
+        mask_logit = layers.Conv2D(1, 1, use_bias=True, name="aux_mask_conv")(p3)  # [B, 28, 28, 1] at 224
 
     p3_up = NearestUpsample2x(name="fpn_p3_up")(p3)
     p2 = layers.Add(name="fpn_p2_add")([p2, p3_up])
@@ -1213,16 +1220,15 @@ def build_doccorner_simcc_v3(
     # =========================================================================
     # Build Model
     # =========================================================================
-    model = keras.Model(
-        inputs=inp,
-        outputs={
-            "simcc_x": simcc_x,
-            "simcc_y": simcc_y,
-            "score_logit": score_logit,
-            "coords": coords,
-        },
-        name="DocCornerNetV3_SimCC"
-    )
+    outputs = {
+        "simcc_x": simcc_x,
+        "simcc_y": simcc_y,
+        "score_logit": score_logit,
+        "coords": coords,
+    }
+    if aux_mask:
+        outputs["mask_logit"] = mask_logit
+    model = keras.Model(inputs=inp, outputs=outputs, name="DocCornerNetV3_SimCC")
 
     return model
 
@@ -1251,6 +1257,7 @@ def create_model(
     score_from: str = "c5",
     score_ch: int = 0,
     score_pool: str = "avg",
+    aux_mask: bool = False,
 ):
     """
     Factory function to create DocCornerNetV3 training model with SimCC.
@@ -1260,6 +1267,7 @@ def create_model(
     - simcc_y: [B, 4, num_bins] - Y coordinate logits
     - score_logit: [B, 1] - document presence logit
     - coords: [B, 8] - decoded coordinates
+    - mask_logit: [B, img_size/8, img_size/8, 1] - with aux_mask only, the logit of the document covering each cell
 
     Args:
         alpha: MobileNetV3 width multiplier (default 0.75)
@@ -1273,6 +1281,7 @@ def create_model(
         gau_hidden_dim: GAU hidden dimension (default 64)
         fc_expansion_dim: FC expansion dimension (0=disabled, 256=RTMPose default)
         score_pool: Pooling of the presence output ('avg', 'avgmax', 'avgmax_fine'; see build_doccorner_simcc_v3)
+        aux_mask: Output of the document mask, for the loss of training alone (see build_doccorner_simcc_v3)
 
     Returns:
         DocCornerNetV3 Keras Model (training version)
@@ -1301,6 +1310,7 @@ def create_model(
         score_from=score_from,
         score_ch=score_ch,
         score_pool=score_pool,
+        aux_mask=aux_mask,
     )
 
 
@@ -1322,7 +1332,8 @@ def create_inference_model(train_model):
     - coords: [B, 8] - normalized corner coordinates (x0,y0,x1,y1,x2,y2,x3,y3)
     - score: [B, 1] - document presence logit (apply sigmoid for probability)
 
-    The inference model shares weights with the training model.
+    The inference model shares weights with the training model. It holds only the layers its two outputs need: the
+    branch of the document mask of training (aux_mask_conv, with aux_mask) is not part of it.
 
     Args:
         train_model: Training model created by create_model()

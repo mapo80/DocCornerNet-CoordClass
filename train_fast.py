@@ -40,7 +40,9 @@ split folders; --extra_data adds the subfolders of another folder (synthetic spl
 correction of "gradino 1" each, off by default (train_recipe.sh: FIX_* variables; test_recipe_fixes.py).
 --small_doc_repeat K, temporary too: the small real documents K times per training epoch (train_recipe.sh:
 SMALL_DOC_REPEAT). --presence_mining, temporary too: the presence loss weighs the samples hard for presence, not those
-hard for the corners (train_recipe.sh: PRESENCE_MINING).
+hard for the corners (train_recipe.sh: PRESENCE_MINING). --aux_mask (an option of train_ultra.py, temporary too): a
+loss of training alone on where the document is, logged as the mask loss of each epoch; the inference model and the
+exports are those without it (train_recipe.sh: AUX_MASK; test_aux_mask.py).
 
 Extra options: --log_every, --cache_dir, --seed, --train_list, --val_list, --extra_data, and two whose best value
 depends on the GPU
@@ -507,7 +509,7 @@ class FastLoop:
     weight tensor). The warp of the augmentation has no XLA kernel: that is why `_prepare` stays outside.
     """
 
-    N_SUMS = 7      # loss, simcc, coord, score, iou, corner error, number of steps
+    N_SUMS = 7      # loss, simcc, coord, score, iou, corner error, number of steps; with --aux_mask the mask loss after them
 
     def __init__(self, model, optimizer, trainer, args, n_train, mixed_precision):
         self.model, self.optimizer, self.trainer, self.args = model, optimizer, trainer, args
@@ -518,7 +520,8 @@ class FastLoop:
         self.hard_threshold = float(args.hard_mining_threshold)
         self.hard_top_k = float(args.hard_mining_top_k)
 
-        self.sums = tf.Variable(tf.zeros([self.N_SUMS]), trainable=False)
+        self.aux_mask = bool(args.aux_mask)
+        self.sums = tf.Variable(tf.zeros([self.N_SUMS + (1 if self.aux_mask else 0)]), trainable=False)
         self.ema = self.backup = None
         if args.ema_decay > 0:
             self.ema = [tf.Variable(tf.convert_to_tensor(w), trainable=False) for w in model.trainable_weights]
@@ -725,7 +728,7 @@ class FastLoop:
             weights = self.hard_weights(idx[j]) if args.hard_mining else None
             score_weights = self.presence_weights(idx[j]) if self.presence_mining else None
             with tf.GradientTape() as tape:
-                total, coords_pred, loss_simcc, loss_coord, loss_score, score_logit = trainer._compute_loss(
+                total, coords_pred, loss_simcc, loss_coord, loss_score, score_logit, loss_mask = trainer._compute_loss(
                     images[j], coords[j], has_doc[j], training=True, sample_weights=weights, score_weights=score_weights)
                 scaled = total
                 if self.mixed_precision and hasattr(self.optimizer, "scale_loss"):
@@ -739,7 +742,8 @@ class FastLoop:
                     presence = tf.abs(has_doc[j] - tf.sigmoid(tf.stop_gradient(score_logit))[:, 0])
                 self.hard_update(idx[j], trainer.compute_per_sample_max_corner_error(coords_pred, coords[j], has_doc[j]), presence)
             iou, corner_err = batch_metrics(coords_pred, coords[j], has_doc[j], args.img_size)
-            sums.append(tf.stack([total, loss_simcc, loss_coord, loss_score, iou, corner_err, 1.0]))
+            sums.append(tf.stack([total, loss_simcc, loss_coord, loss_score, iou, corner_err, 1.0]
+                                 + ([loss_mask] if self.aux_mask else [])))
 
         if self.grad_sum is not None:
             for acc, g in zip(self.grad_sum, summed):
@@ -765,8 +769,9 @@ class FastLoop:
         return coords_pred, tf.sigmoid(score_logit), tf.stack([total, loss_simcc, loss_coord, loss_score])
 
     def train_epoch(self, dataset, steps, desc="  Train"):
-        """One pass over the training batches. Returns the six epoch averages and the images per second."""
-        self.sums.assign(tf.zeros([self.N_SUMS]))
+        """One pass over the training batches. Returns the six epoch averages (with --aux_mask a seventh, the mask
+        loss) and the images per second."""
+        self.sums.assign(tf.zeros_like(self.sums))
         batch_size = self.args.batch_size
         every = max(1, self.args.log_every // self.per_call)
         done = 0
@@ -787,7 +792,7 @@ class FastLoop:
         s = self.sums.numpy()
         pbar.close()
         steps_done = max(float(s[6]), 1.0)
-        return [float(v) / steps_done for v in s[:6]], steps_done * batch_size / (time.time() - start)
+        return [float(v) / steps_done for v in [*s[:6], *s[7:]]], steps_done * batch_size / (time.time() - start)
 
     def validate(self, dataset, steps, coords_np, has_doc_np, desc="  Val  "):
         """Validation with the EMA weights when enabled. Returns (four mean losses, metrics dict)."""
@@ -871,7 +876,7 @@ def build_model(args):
         backbone=args.backbone, alpha=args.alpha, backbone_weights=_normalize_backbone_weights(args.backbone_weights),
         fpn_ch=args.fpn_ch, simcc_ch=args.simcc_ch, img_size=args.img_size, num_bins=args.num_bins, tau=args.tau,
         use_gau=args.use_gau, gau_hidden_dim=args.gau_hidden_dim, fc_expansion_dim=args.fc_expansion_dim,
-        score_from=args.score_from, score_ch=args.score_ch, score_pool=args.score_pool,
+        score_from=args.score_from, score_ch=args.score_ch, score_pool=args.score_pool, aux_mask=args.aux_mask,
     )
 
 
@@ -982,6 +987,8 @@ def main():
     if args.presence_mining and not (args.hard_mining and args.hard_mining_score):
         parser.error("--presence_mining needs --hard_mining and --hard_mining_score: it changes which samples weigh more "
                      "on the presence loss")
+    if args.aux_mask and args.mixup_alpha > 0:
+        parser.error("--aux_mask with --mixup_alpha: a mixed image has two documents and its mixed corners no mask")
     if args.fix_edge_target and args.label_smoothing > 0:
         parser.error("--fix_edge_target makes the expected bin equal to the label; the uniform part of --label_smoothing would move it again")
     if args.data_root is not None and args.val_split == "validation":
@@ -1078,6 +1085,7 @@ def main():
     )
     trainer.hard_weight_on_score = args.hard_mining_score
     trainer.fix_edge_target = args.fix_edge_target
+    trainer.aux_mask = args.aux_mask
     loop = FastLoop(model, optimizer, trainer, args, n_train, mixed_precision)
 
     hard_start_epoch = int(args.epochs * args.hard_mining_start)
@@ -1103,7 +1111,7 @@ def main():
     print(f"augment={args.augment} rotation={args.rotation_range} perspective={args.perspective_intensity} "
           f"mixup={args.mixup_alpha} ema={args.ema_decay} hard_mining={args.hard_mining} lr_schedule={args.lr_schedule}", flush=True)
     fixes = [k for k in ("fix_photometry", "fix_edge_target", "fix_resize", "fix_geometry", "fix_corner_order",
-                         "presence_mining") if getattr(args, k)]
+                         "presence_mining", "aux_mask") if getattr(args, k)]
     print(f"gradino-1 options: {' '.join('--' + k for k in fixes) or 'none'}; use_gau={args.use_gau}; "
           f"small_doc_repeat={args.small_doc_repeat}", flush=True)
     print("The first steps of epoch 1 include the graph compilation.", flush=True)
@@ -1142,7 +1150,8 @@ def main():
 
         print(f"Epoch {epoch + 1:3d}/{args.epochs} | LR={current_lr:.1e} | {epoch_time:.1f}s "
               f"(train {train_time:.1f}s at {train_rate:.0f} img/s, val {epoch_time - train_time:.1f}s)", flush=True)
-        print(f"    Train: loss={train_avg[0]:.4f} (simcc={train_avg[1]:.4f} coord={train_avg[2]:.4f} score={train_avg[3]:.4f})"
+        mask = f" mask={train_avg[6]:.4f}" if args.aux_mask else ""
+        print(f"    Train: loss={train_avg[0]:.4f} (simcc={train_avg[1]:.4f} coord={train_avg[2]:.4f} score={train_avg[3]:.4f}{mask})"
               f"  err={train_avg[5]:.1f}px  IoU={train_avg[4]:.3f}", flush=True)
         print(f"    Val:   loss={val_losses[0]:.4f} (simcc={val_losses[1]:.4f} coord={val_losses[2]:.4f} score={val_losses[3]:.4f})", flush=True)
         print(f"           err_mean={val_metrics['corner_error_px']:.1f}px  err_p95={val_metrics['corner_error_p95_px']:.1f}px  "
@@ -1156,7 +1165,7 @@ def main():
             print(f"           OHEM: {n_hard} hard samples (avg err: {avg_err:.1f}px){presence_text(presence)} "
                   f"[{'ACTIVE' if epoch >= hard_start_epoch else 'inactive'}]", flush=True)
 
-        history["train"].append(dict(zip(["loss", "loss_simcc", "loss_coord", "loss_score", "iou", "corner_err_px"], train_avg)))
+        history["train"].append(dict(zip(["loss", "loss_simcc", "loss_coord", "loss_score", "iou", "corner_err_px", "loss_mask"], train_avg)))
         if presence is not None:
             history["train"][-1].update(zip(["presence_hard", "presence_hard_documents", "presence_hard_empty"], presence))
         history["val"].append({**dict(zip(["loss", "loss_simcc", "loss_coord", "loss_score"], val_losses)), **val_metrics,
