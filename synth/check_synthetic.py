@@ -1,7 +1,15 @@
 """Checks a split packed by pack_synthetic.py before it is used, and draws a contact sheet to look at.
 
   usage: python check_synthetic.py <split_dir> <a parquet shard of the dataset> <sources.txt> <sheet.jpg>
+                                   [--near_share S] [--far_margin M] [--scene_source_cap C]
   <sources.txt>: the photos the split may be made from (one file name per line).
+  --near_share S, --far_margin M: a lot made with make_synthetic.py --near_edge_share S --far_margin M; instead of
+  "at least a third of the documents within 5% of the border": that share is S (within the larger of 0.03 and two
+  standard errors of a share of n documents, 2 sqrt(S (1 - S) / n): a run that ends short), and every document
+  not near the border (provenance near_edge) is at least M from it. --scene_source_cap C: instead of 30%, no scene
+  source above C of the images (a lot on the scenes of a few sources, make_synthetic.py --scene_share).
+A split with no document (only *empty_ images) is checked for what applies to it (schema, names, sources, EXIF,
+scene sources) and its sheet shows the first 60 images.
 Checks (exit 1 if one fails): same schema as the dataset; every scene and document photo listed in
 <sources.txt>; corners in [0, 1], clockwise, first corner = argmin(x + y) in normalised coordinates;
 no EXIF in the JPEGs; provenance.jsonl has one line per image, with the same names.
@@ -27,7 +35,15 @@ import numpy as np
 import pyarrow.parquet as pq
 from PIL import Image
 
-split_dir, schema_shard, sources_txt, sheet_path = sys.argv[1:5]
+args = sys.argv[1:]
+opt = {}
+for k in ("--near_share", "--far_margin", "--scene_source_cap"):
+    if k in args:
+        i = args.index(k); opt[k] = float(args[i + 1]); del args[i:i + 2]
+if len(args) != 4:
+    sys.exit(__doc__)
+split_dir, schema_shard, sources_txt, sheet_path = args
+SOURCE_CAP = opt.get("--scene_source_cap", 0.30)
 COLS = ["corner_tl_x", "corner_tl_y", "corner_tr_x", "corner_tr_y", "corner_br_x", "corner_br_y", "corner_bl_x", "corner_bl_y"]
 allowed = {l.strip() for l in open(sources_txt) if l.strip()}
 failures = []
@@ -116,7 +132,7 @@ if pd and all(p.get("kind") == "substitution" for p in prov.values()):
     print("document sources:", dict(collections.Counter(p["document_source"] for p in pd).most_common()))
     print("halo filled: %d images; pasted edge blur p50 %.2f; light residual of receipts and sheets p50 %.4f" % (
           sum(p["inpainted_px"] > 0 for p in pd), np.median([p["paste_sigma"] for p in pd]), np.median(lr) if lr else 0))
-else:
+elif pd:
     area = np.array([p["area"] for p in pd]); border = np.array([p["border"] for p in pd]); tilt = np.abs([p["tilt"] for p in pd])
     marg = np.array([p["first_corner_margin"] for p in pd]); xy = np.array([p["xy_margin"] for p in pd])
     ins = np.array([max(p["predicted_inset_px224"]) for p in pd])
@@ -127,7 +143,17 @@ else:
     print("tilt from upright |deg|: p50 %.1f p75 %.1f p90 %.1f p95 %.1f p99 %.1f max %.1f" % tuple(np.percentile(tilt, [50, 75, 90, 95, 99, 100])),
           "; share <= 10, 20, 30, 40:", [round(float((tilt <= t).mean()), 3) for t in (10, 20, 30, 40)])
     lab_border = np.array([min(r[1].min(), 1 - r[1].max()) for r in docs])                # from the labels themselves
-    check((lab_border < 0.05).mean() >= 1 / 3 and lab_border.min() > 0, f"at least a third of the documents with a corner within 5% of the border, all inside ({(lab_border < 0.05).mean():.1%}, min {lab_border.min():.4f})")
+    if "--near_share" not in opt:
+        check((lab_border < 0.05).mean() >= 1 / 3 and lab_border.min() > 0, f"at least a third of the documents with a corner within 5% of the border, all inside ({(lab_border < 0.05).mean():.1%}, min {lab_border.min():.4f})")
+    else:
+        s_ = opt["--near_share"]
+        tol = max(0.03, 2 * np.sqrt(s_ * (1 - s_) / len(docs)))
+        check(abs((lab_border < 0.05).mean() - s_) <= tol and lab_border.min() > 0,
+              f"{s_:.0%} (+-{tol:.0%}) of the documents with a corner within 5% of the border, all inside ({(lab_border < 0.05).mean():.1%}, min {lab_border.min():.4f})")
+    if "--far_margin" in opt:
+        near_flag = np.array([prov[r[0]]["near_edge"] for r in docs])
+        far_bad = [r[0] for r, b, f in zip(docs, lab_border, near_flag) if not (0.005 - 1e-4 <= b <= 0.05 + 1e-4 if f else b >= opt["--far_margin"] - 1e-4)]
+        check(not far_bad, f"documents near the border within 0.5-5% of it, the others at least {opt['--far_margin']} from it (bad: {far_bad[:3]})")
     check(tilt.max() <= 45 and (tilt <= 30).mean() > 0.5, f"tilt within +-45 degrees, mostly within +-30 ({(tilt <= 30).mean():.1%}, max {tilt.max():.1f})")
     print("first-corner margin (deg): min %.2f p1 %.2f p5 %.2f median %.2f" % tuple(np.percentile(marg, [0, 1, 5, 50])),
           "| x+y margin: min %.4f p1 %.4f p5 %.4f median %.4f" % tuple(np.percentile(xy, [0, 1, 5, 50])))
@@ -141,7 +167,7 @@ else:
     print("document formats:", dict(collections.Counter(p["document_format"] for p in pd).most_common()))
     src_share = collections.Counter(p["scene_source"] for p in prov.values())
     print("scene sources:", dict(src_share.most_common()))
-    check(max(src_share.values()) <= 0.30 * len(prov) + 1, f"no scene source above 30% of the images (largest {max(src_share.values()) / len(prov):.1%})")
+    check(max(src_share.values()) <= SOURCE_CAP * len(prov) + 1, f"no scene source above {SOURCE_CAP:.0%} of the images (largest {max(src_share.values()) / len(prov):.1%})")
     phys = [p for p in pd if p["pose_mode"] == "physical"]
     anyw = [p for p in pd if p["pose_mode"] == "anywhere"]
     check(len(phys) + len(anyw) == len(pd), f"pose of every document physical or anywhere ({len(phys)} + {len(anyw)} of {len(pd)})")
@@ -168,21 +194,35 @@ else:
     print("busy cells under the document and its margin: max %.3f, share of documents with none %.2f, p50 %.3f p90 %.3f"
           % (busy.max(), (busy == 0).mean(), *np.percentile(busy, [50, 90])))
 
-# contact sheet: 20 images per area band, in name order
+else:                                                    # no document: the scenes only
+    sc = collections.Counter(p["scene_photo"] for p in prov.values())
+    src_share = collections.Counter(p["scene_source"] for p in prov.values())
+    print("scenes: %d photos for %d images (max uses of one: %d), %d sources" % (len(sc), len(prov), max(sc.values()), len(src_share)))
+    print("scene sources:", dict(src_share.most_common()))
+    check(max(src_share.values()) <= SOURCE_CAP * len(prov) + 1, f"no scene source above {SOURCE_CAP:.0%} of the images (largest {max(src_share.values()) / len(prov):.1%})")
+    check(not [n for n, p in prov.items() if p.get("document_photo")], "no document_photo on an image with no document")
+    print("paired with an image with a document (paired_with): %d; window drawn for a document (window_document): %d"
+          % (sum(bool(p.get("paired_with")) for p in prov.values()), sum(bool(p.get("window_document")) for p in prov.values())))
+
+# contact sheet: 20 images per area band, in name order (no document: the first 60)
 pick = []
 for lo, hi in ((0.0, 0.05), (0.05, 0.10), (0.10, 1.0)):
     pick += [r for r in docs if lo <= prov[r[0]]["area"] < hi][:20]
+if not docs:
+    pick = rows[:60]
 CELL, COLS_SHEET = 330, 6
 sheet = np.full(((len(pick) + COLS_SHEET - 1) // COLS_SHEET * CELL, COLS_SHEET * CELL, 3), 25, np.uint8)
 for i, (n, q, (w, h), data) in enumerate(pick):
     img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
     k = (CELL - 8) / max(w, h)
     t = cv2.resize(img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
-    cv2.polylines(t, [np.round(q * [w * k, h * k] - 0.5).astype(np.int32)], True, (60, 220, 60), 1, cv2.LINE_AA)
+    if q is not None:
+        cv2.polylines(t, [np.round(q * [w * k, h * k] - 0.5).astype(np.int32)], True, (60, 220, 60), 1, cv2.LINE_AA)
     y, x = (i // COLS_SHEET) * CELL + 4, (i % COLS_SHEET) * CELL + 4
     sheet[y:y + t.shape[0], x:x + t.shape[1]] = t
-    cv2.putText(sheet, f"{n.split('_')[-1][:-4]} {prov[n]['area'] * 100:.1f}%", (x + 3, y + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3)
-    cv2.putText(sheet, f"{n.split('_')[-1][:-4]} {prov[n]['area'] * 100:.1f}%", (x + 3, y + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 255), 1)
+    tag = f"{n.split('_')[-1][:-4]} " + (f"{prov[n]['area'] * 100:.1f}%" if q is not None else "vuota")
+    cv2.putText(sheet, tag, (x + 3, y + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3)
+    cv2.putText(sheet, tag, (x + 3, y + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 255), 1)
 cv2.imwrite(sheet_path, sheet, [cv2.IMWRITE_JPEG_QUALITY, 88])
 print("contact sheet ->", sheet_path)
 sys.exit(1 if failures else 0)

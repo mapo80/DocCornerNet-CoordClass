@@ -6,8 +6,10 @@ copy of the lists and of the extra folder (shards linked, provenance rewritten, 
 rewritten) with one defect of each kind (each must be named), once on the lists as they are with a copy of the
 variant list train_subst_oldsynth.txt and of its folder train_oldsynth (provenance rewritten, the first shard
 rewritten) with one defect of each kind of the variants (each must be named), among them names cited by the old
-generator (*_photo_original) that are not a copy, bytes and label, of their source, or that touch val.txt.
-Three runs of check_v2_1.py, one at a time: about 1 min, 1.5 GB.
+generator (*_photo_original) that are not a copy, bytes and label, of their source, or that touch val.txt; then
+twice with a small variant folder of synthetic images with no document (empty_scenes): an empty image needs its
+scene and no donor document, a document needs both.
+Five runs of check_v2_1.py, one at a time: about 1 min, 1.5 GB each.
 
     python splits/test_check_v2_1.py <dataset_dir> <extra_dir> --scratch <dir> [--splits <lists_dir>]
 """
@@ -80,6 +82,69 @@ def same_bytes_other_label(dataset, train_real, listed):
     by_sha = {info[t][0]: t for t in train_real}
     return next((n, by_sha[info[n][0]]) for n in sorted(info)
                 if n not in listed and info[n][0] in by_sha and info[n][1:] != info[by_sha[info[n][0]]][1:])
+
+
+EMPTY_FOLDER, EMPTY_SOURCE = "train_emptycheck", "train_smallsynth"
+
+
+def empty_scenes(dataset, extra, splits, tmp, lists, real):
+    """Synthetic images with no document in a variant folder: they have a scene and no donor document. A folder
+    EMPTY_FOLDER (4 rows copied from the first shard of EMPTY_SOURCE, renamed) beside the folders of the split:
+    three empty rows (scene in train.txt; no scene; scene in val.txt) and one with a document but no document_photo.
+    Two runs of check_v2_1.py: the empty row with its scene in train.txt alone (it must pass), the three others
+    (each must be named, for its own reason and no other). Returns the number of red tests."""
+    rows = pq.ParquetFile(sorted((extra / EMPTY_SOURCE).glob("*.parquet"))[0]).read_row_group(0).to_pylist()[:4]
+    kinds = ("variant_empty_train_scene_only", "variant_empty_missing_scene", "variant_empty_scene_outside_train",
+             "variant_positive_missing_document")
+    scenes = (real["train"][0], None, real["val"][0], real["train"][1])
+    folder = tmp / "extra_empty"
+    folder.mkdir()
+    for f in EXTRA:
+        (folder / f).symlink_to((extra / f).resolve())
+    (folder / EMPTY_FOLDER).mkdir()
+    prov = []
+    for i, (r, kind, scene) in enumerate(zip(rows, kinds, scenes)):
+        empty = kind.startswith("variant_empty")
+        name = f"trainemptycheck{'empty' if empty else 'doc'}_{i:06d}.jpg"
+        r["filename"] = r["image"]["path"] = name
+        r["is_negative"] = empty
+        if empty:
+            r.update({c: None for c in CORNERS})
+        prov.append({"split": EMPTY_FOLDER, "filename": name, "label": "synthetic_none" if empty else "synthetic_exact",
+                     "scene_photo": scene, "document_photo": None, "test": kind})
+    schema = pq.read_schema(sorted((extra / EMPTY_SOURCE).glob("*.parquet"))[0])
+    pq.write_table(pa.Table.from_pylist(rows, schema=schema), folder / EMPTY_FOLDER / "data-00000.parquet")
+    (folder / EMPTY_FOLDER / "provenance.jsonl").write_text("".join(json.dumps(p) + "\n" for p in prov))
+    (folder / EMPTY_FOLDER / "names.txt").write_text("".join(p["filename"] + "\n" for p in prov))
+    (tmp / "empty").mkdir()
+    accepted, rejected = tmp / "empty" / "train_empty_accepted.txt", tmp / "empty" / "train_empty_rejected.txt"
+    accepted.write_text("\n".join(lists["train"] + [prov[0]["filename"]]) + "\n")
+    rejected.write_text("\n".join(lists["train"] + [p["filename"] for p in prov[1:]]) + "\n")
+    failed = 0
+    code, out = check(dataset, folder, splits, [accepted])
+    ok = code == 0 and "all checks passed" in out and prov[0]["filename"] not in out
+    failed += not ok
+    print(f"{'GREEN' if ok else 'RED  '}  {kinds[0]}: an empty image with only its scene, in train.txt, is accepted")
+    if not ok:
+        print("\n--- output of check_v2_1.py on the accepted empty image\n" + out)
+    code, out = check(dataset, folder, splits, [rejected])
+    lines = out.splitlines()
+    v = rejected.name
+    reasons = {
+        kinds[1]: f"{v}: added images without a scene_photo in provenance.jsonl",
+        kinds[2]: f"{v}: added images with a source outside the real images of train.txt",
+        kinds[3]: f"{v}: added documents without a document_photo in provenance.jsonl",
+    }
+    for p in prov[1:]:
+        reason = reasons[p["test"]]
+        named = [line for line in lines if p["filename"] in line]
+        ok = code == 1 and bool(named) and all(reason in line for line in named)
+        failed += not ok
+        print(f"{'GREEN' if ok else 'RED  '}  {p['test']}: rejected, named only as \"{reason.split(': ', 1)[1]}\" "
+              f"({len(named)} lines name it)")
+        if not ok:
+            print("      " + "\n      ".join(named or ["(not named)"]))
+    return failed
 
 
 def main():
@@ -238,8 +303,7 @@ def main():
             "variant: corner order": (f"{v}: documents whose corners are not clockwise", turned_v["filename"]),
             "variant: a source outside train.txt": (f"{v}: added images with a source outside the real images of train.txt",
                                                     f"{wrong_src['filename']} <- {real['val'][0]}"),
-            "variant: an added image without both sources": (f"{v}: added images without scene_photo and document_photo",
-                                                             no_src["filename"]),
+            "variant: an added image without its scene": (f"{v}: added images without a scene_photo", no_src["filename"]),
             "variant: an added real image whose group touches test_clean": (
                 f"{v}: added real images whose group touches val.txt, control.txt or test_clean.txt", clean_relative),
             "variant: an added copy with different labels": (f"{v}: copies with different labels", conflict_copy),
@@ -261,6 +325,8 @@ def main():
             print(f"{'GREEN' if ok else 'RED  '}  named: {what}")
         if failed > failed_before:
             print("\n--- output of check_v2_1.py on the defective variant\n" + out)
+
+        failed += empty_scenes(dataset, extra, args.splits, tmp, lists, real)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"\n{failed} red" if failed else "\nall green")

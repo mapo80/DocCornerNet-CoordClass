@@ -32,8 +32,9 @@ with 1 and names the offending files if any check fails.
     have labels more than one pixel at 224 apart; every name is a row of the folders of train.txt or of those
     folders, every added name a row of those folders or a real image of the dataset's train/val folders whose
     group has no member in val.txt, control.txt or test_clean.txt (variant_control_halo.py); every document of
-    the list is in the corner order; every added image of those folders has a scene_photo and a document_photo
-    in provenance.jsonl, both among the real images of train.txt; where its provenance also names the photo the
+    the list is in the corner order; every added image of those folders has a scene_photo in provenance.jsonl and,
+    if it has a document (not is_negative), a document_photo, every one named among the real images of train.txt
+    (an empty synthetic scene has its scene and no donor); where its provenance also names the photo the
     old generator cited (scene_photo_original, document_photo_original), that photo is a real image of the
     dataset's train/val folders with the bytes (SHA-1) and the label (is_negative, the 8 corners exactly) of
     scene_photo / document_photo, and is neither in the halo of the control, nor in excluded.tsv, nor in a group
@@ -314,9 +315,13 @@ def main():
         if bad:
             problem(f"{v}: documents whose corners are not clockwise from argmin(x + y)", bad)
         new = sorted(added & variant_rows & set(vprov))
-        no_source = [n for n in new if not (vprov[n].get("scene_photo") and vprov[n].get("document_photo"))]
-        if no_source:
-            problem(f"{v}: added images without scene_photo and document_photo in provenance.jsonl", no_source)
+        # the scene always; the donor document only where there is a document (an empty scene has none)
+        no_scene = [n for n in new if not vprov[n].get("scene_photo")]
+        if no_scene:
+            problem(f"{v}: added images without a scene_photo in provenance.jsonl", no_scene)
+        no_document = [n for n in new if not neg[n] and not vprov[n].get("document_photo")]
+        if no_document:
+            problem(f"{v}: added documents without a document_photo in provenance.jsonl", no_document)
         outside = [f"{n} <- {vprov[n][k]}" for n in new for k in ("scene_photo", "document_photo")
                    if vprov[n].get(k) and vprov[n][k] not in train_real]
         if outside:

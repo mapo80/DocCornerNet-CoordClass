@@ -8,7 +8,9 @@ it comes from, and a provenance.jsonl beside the shards (one line per image: sou
   writes <split_dir>/data-NNNNN.parquet (1000 rows each), <split_dir>/provenance.jsonl and <split_dir>/names.txt
   (the file names, one per line, for the split lists); file names are
   <prefix>doc_NNNNNN.jpg and <prefix>empty_NNNNNN.jpg (NNNNNN = number of the synthetic image).
-  The JPEG bytes are those written by make_synthetic.py (no EXIF).
+  The JPEG bytes are those written by make_synthetic.py (no EXIF). An image with no document keeps, when its labels
+  have them, paired_with (empty_pairs.py: the packed image with a document whose window it is) and window_document
+  (make_synthetic.py --empty_like_documents: the document its window was drawn for, not pasted).
 """
 import json, os, re, sys
 import pyarrow as pa
@@ -18,6 +20,7 @@ COLS = ["corner_tl_x", "corner_tl_y", "corner_tr_x", "corner_tr_y", "corner_br_x
 SHARD = 1000
 POSE_KEYS = ("area", "near_edge", "border", "tilt", "first_corner_margin", "xy_margin", "doc_area_mm2", "ref_area_mm2", "px_per_mm",
              "ref_px_per_mm", "plane_scale", "scale_ratio", "perspective", "busy_share", "predicted_inset_px224")
+EMPTY_KEYS = ("paired_with", "window_document")    # of an image with no document, when its labels have them
 
 
 def packed_name(file, prefix, negative):
@@ -51,6 +54,8 @@ def main(argv):
             if not neg:
                 p.update({k: l[k] for k in POSE_KEYS})
                 p["document_edge"] = l["document_edge"]
+            else:
+                p.update({k: l[k] for k in EMPTY_KEYS if k in l})
             prov.append(p)
     names = [r["filename"] for r in rows]
     if len(set(names)) != len(names):

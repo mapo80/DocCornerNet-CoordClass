@@ -66,11 +66,22 @@ distance from the border); what changes:
   - --part k/n: one of n disjoint parts of a run, for parallel processes: the scene photos with crc32(name) % n == k
     and the physical documents with index % n == k; images named syn_{k * 100000 + i}. The parts of one run never
     share a scene photo or a physical document, so the caps of each part hold for their union.
+  - options of a run of the pose anywhere (the defaults are the constants above, those of the lot train_smallsynth):
+    --min_window_side PX (MIN_SIDE_ANYWHERE): short side of a window, photo pixels; --near_edge_share F (NEAR_EDGE_SHARE)
+    and --far_margin F (FAR_MARGIN): the share of documents near the border and the distance of the others;
+    --scene_share F and --document_share F (both ANYWHERE_SHARE): the images one scene source, and one document
+    source, may give (a lot on the scenes of a few sources needs a larger scene share); --empty_like_documents: an
+    image with no document gets its window as one with a document would (a document and its area band drawn, its
+    pose found, the window cut, nothing pasted), not from empty_window: the windows with and without a document
+    then come from one process; --first_index N: images named syn_{N + k * PART_STRIDE + i} (lots of one folder).
 labels.json records for every image pose_mode, scene_scale (the scene had a scale), scale_ratio (as above; 1 in the
-physical pose; None without a scale), busy_share, and the perspective of a frontal pose.
+physical pose; None without a scale), busy_share, and the perspective of a frontal pose; with --empty_like_documents an
+image with no document records window_document, the document its window was drawn for (not pasted).
 
 usage: python make_synthetic.py <work_dir> <sam_hq_vit_b.pth> <out_dir> [n_images] [seed] [--empty N] [--scene_uses K]
-                                [--pose physical|anywhere] [--part k/n]
+                                [--pose physical|anywhere] [--part k/n] [--min_window_side PX] [--near_edge_share F]
+                                [--far_margin F] [--scene_share F] [--document_share F] [--empty_like_documents]
+                                [--first_index N]
   --empty N: how many of the n_images have no document (default 15%).
   --scene_uses K: images one scene photo may give (default 3).
   --pose: physical (default, steps 1-7) or anywhere (above).
@@ -681,12 +692,12 @@ def frontal_quad(size, t, pitch, yaw, focal):
     return None if (z <= 0).any() else q
 
 
-def border_position(span, near, side, d, rng):
+def border_position(span, near, side, d, rng, far=FAR_MARGIN):
     """Offset (x, y), normalised, of the top-left of the bounding box (span = its normalised size) inside the frame:
-    near the border (side 0..3 = left, right, top, bottom at distance d) or at least FAR_MARGIN from it; None if
-    it does not fit."""
-    lo = np.array([FAR_MARGIN, FAR_MARGIN])
-    hi = 1.0 - FAR_MARGIN - np.asarray(span, float)
+    near the border (side 0..3 = left, right, top, bottom at distance d) or at least far (FAR_MARGIN) from it; None
+    if it does not fit."""
+    lo = np.array([far, far])
+    hi = 1.0 - far - np.asarray(span, float)
     if (hi < lo).any():
         return None
     off = np.array([rng.uniform(lo[0], hi[0]), rng.uniform(lo[1], hi[1])])
@@ -698,9 +709,10 @@ def border_position(span, near, side, d, rng):
     return off
 
 
-def place_anywhere(geo, busy, d, near, band, rng, why):
+def place_anywhere(geo, busy, d, near, band, rng, why, far=FAR_MARGIN):
     """Pose of document d on a scene photo, pose "anywhere" (see the module docstring), or None: the corners of the
-    document on the photo (its top-left first), the window and the facts of the pose. why counts the refusals."""
+    document on the photo (its top-left first), the window and the facts of the pose. why counts the refusals.
+    far: the least distance from the border of a document not near it (FAR_MARGIN, --far_margin)."""
     asp = d["rect"][0] / d["rect"][1]
     scale = geo.get("H") is not None
     W, H, m = geo["w"], geo["h"], geo["min_side"]
@@ -750,7 +762,7 @@ def place_anywhere(geo, busy, d, near, band, rng, why):
             laid = lay(c)
             if laid is not None:
                 qn = (laid[0] - [x0, y0]) / [ww, wh]
-                off = border_position(qn.max(0) - qn.min(0), near, side, dist, rng)
+                off = border_position(qn.max(0) - qn.min(0), near, side, dist, rng, far)
                 laid = None if off is None else lay(c + (off - qn.min(0)) * [ww, wh])
             if laid is None or cv2.contourArea(cv2.convexHull(laid[0].astype(np.float32))) < 0.999 * polygon_area(laid[0]):
                 why["behind the camera or off the window"] += 1
@@ -776,7 +788,7 @@ def place_anywhere(geo, busy, d, near, band, rng, why):
                 continue
             q0 = q0 * np.sqrt(A_target / polygon_area(q0))
             span = (q0.max(0) - q0.min(0)) / [ww, wh]
-            off = border_position(span, near, side, dist, rng)
+            off = border_position(span, near, side, dist, rng, far)
             if off is None:
                 why["behind the camera or off the window"] += 1
                 continue
@@ -790,7 +802,7 @@ def place_anywhere(geo, busy, d, near, band, rng, why):
         if not band[0] <= share <= band[1]:
             why["area off its band"] += 1
             continue
-        if not (NEAR_EDGE[0] <= border <= NEAR_EDGE[1] if near else border >= FAR_MARGIN):
+        if not (NEAR_EDGE[0] <= border <= NEAR_EDGE[1] if near else border >= far):
             why["border rule"] += 1
             continue
         label = canonical(qn)
@@ -889,10 +901,12 @@ def cut_window(img, win):
 
 
 # ---------------------------------------------------------------- main
-def plan(n_doc, n_empty, rng):
-    """Kinds of the images, shuffled: NEAR_EDGE_SHARE of the documents near the border."""
-    n_near = int(round(NEAR_EDGE_SHARE * n_doc))
-    items = [("doc", i < n_near) for i in range(n_doc)] + [("empty", False)] * n_empty
+def plan(n_doc, n_empty, rng, near_share=NEAR_EDGE_SHARE, empty_near=False):
+    """Kinds of the images, shuffled: near_share (NEAR_EDGE_SHARE) of the documents near the border; with empty_near
+    the images with no document too (their window is drawn as for a document, --empty_like_documents)."""
+    n_near = int(round(near_share * n_doc))
+    n_near_empty = int(round(near_share * n_empty)) if empty_near else 0
+    items = [("doc", i < n_near) for i in range(n_doc)] + [("empty", i < n_near_empty) for i in range(n_empty)]
     return [items[i] for i in rng.permutation(len(items))]
 
 
@@ -934,8 +948,20 @@ def main(argv):
         i = args.index("--pose"); pose = args[i + 1]; del args[i:i + 2]
     if "--part" in args:
         i = args.index("--part"); part = tuple(int(v) for v in args[i + 1].split("/")); del args[i:i + 2]
-    if pose not in ("physical", "anywhere") or part is not None and (pose != "anywhere" or not 0 <= part[0] < part[1]):
+    opts = {}                       # options of the pose anywhere (module docstring); absent: the constants
+    for k, kind in (("--min_window_side", int), ("--near_edge_share", float), ("--far_margin", float), ("--scene_share", float),
+                    ("--document_share", float), ("--first_index", int)):
+        if k in args:
+            i = args.index(k); opts[k] = kind(args[i + 1]); del args[i:i + 2]
+    if "--empty_like_documents" in args:
+        args.remove("--empty_like_documents"); opts["--empty_like_documents"] = True
+    if (pose not in ("physical", "anywhere") or part is not None and (pose != "anywhere" or not 0 <= part[0] < part[1])
+            or opts and pose != "anywhere" or any(a.startswith("--") for a in args)):
         sys.exit(__doc__)
+    min_side = opts.get("--min_window_side", MIN_SIDE_ANYWHERE)
+    near_share, far = opts.get("--near_edge_share", NEAR_EDGE_SHARE), opts.get("--far_margin", FAR_MARGIN)
+    scene_share, document_share = opts.get("--scene_share", ANYWHERE_SHARE), opts.get("--document_share", ANYWHERE_SHARE)
+    like_docs, first_index = opts.get("--empty_like_documents", False), opts.get("--first_index", 0)
     anywhere = pose == "anywhere"
     k_part, n_parts = part or (0, 1)
     work, ckpt, out_dir = args[:3]
@@ -946,7 +972,7 @@ def main(argv):
     scenes = json.load(open(os.path.join(work, "sources.json")))["scenes"]
     if anywhere:
         scenes = [sc for sc in scenes if zlib.crc32(sc["photo"].encode()) % n_parts == k_part]
-    geos = [scene_geometry(sc, MIN_SIDE_ANYWHERE if anywhere else MIN_WINDOW_SIDE) for sc in scenes]
+    geos = [scene_geometry(sc, min_side if anywhere else MIN_WINDOW_SIDE) for sc in scenes]
     for sc in scenes:
         sc["paper"] = np.array(sc["paper_rgb"][::-1], float) if sc.get("paper_rgb") else np.array([200.0, 200.0, 200.0])
     with_ref = [i for i, sc in enumerate(scenes) if sc.get("ref")]
@@ -1001,30 +1027,31 @@ def main(argv):
         k = queue.pop(0); turn[k] += 1
         return docs[groups[k][(turn[k] - 1) % len(groups[k])]]
 
-    share = ANYWHERE_SHARE if anywhere else SOURCE_SHARE
+    share = scene_share if anywhere else SOURCE_SHARE
     draw = SceneDraw(scenes, uses, int(np.ceil(share * n_images)), rng)
-    doc_cap, doc_used = int(np.ceil(ANYWHERE_SHARE * n_images)), collections.Counter()
+    doc_cap, doc_used = int(np.ceil(document_share * n_images)), collections.Counter()
     labels, missed, why = [], collections.Counter(), collections.Counter()
     # a scene photo that held no document of a format in DEAD_AFTER tries has no room for that format
     fails, works = collections.Counter(), collections.defaultdict(bool)
-    kinds = plan(n_images - n_empty, n_empty, rng)
-    if anywhere:     # the area band of each document: SMALL_LOW_SHARE of them in the first
-        n_doc = sum(k == "doc" for k, _ in kinds)
+    kinds = plan(n_images - n_empty, n_empty, rng, near_share, like_docs)
+    if anywhere:     # the area band of each document (and window drawn for one): SMALL_LOW_SHARE of them in the first
+        n_doc = sum(k == "doc" or like_docs for k, _ in kinds)
         bands = iter(rng.permutation([0] * int(round(SMALL_LOW_SHARE * n_doc)) + [1] * (n_doc - int(round(SMALL_LOW_SHARE * n_doc)))))
     exhausted, no_room = set(), set()      # kinds of image no scene can give any more; photos with no room for an empty window
     for kind, near in kinds:
-        name = f"syn_{k_part * PART_STRIDE + len(labels):06d}.jpg"
+        name = f"syn_{first_index + k_part * PART_STRIDE + len(labels):06d}.jpg"
         d = sc = None
-        band = int(next(bands)) if anywhere and kind == "doc" else None
+        as_doc = kind == "doc" or like_docs          # the window of an image with no document drawn as for a document
+        band = int(next(bands)) if anywhere and as_doc else None
         if kind in exhausted:
             missed[f"{kind}: no scene left"] += 1
             continue
-        if kind == "doc":
+        if as_doc:
             for _ in range(len(groups)):                 # a document that fits no scene left gives its turn to the next
                 d = next_document()
                 fmt = d["format"]["name"]
                 placed = None
-                if anywhere and doc_used[d["source"]] >= doc_cap:
+                if anywhere and kind == "doc" and doc_used[d["source"]] >= doc_cap:
                     missed["document source at its cap"] += 1
                     continue
                 if anywhere:
@@ -1042,7 +1069,7 @@ def main(argv):
                     geo = geos[i]
                     img, busy, surface = scene_maps(work, scenes[i]["file"], geo["gw"], geo["gh"], geo["forbid"].tobytes())
                     if anywhere:
-                        placed = place_anywhere(geo, busy, d, near, SMALL_BANDS[band], rng, why)
+                        placed = place_anywhere(geo, busy, d, near, SMALL_BANDS[band], rng, why, far)
                     else:
                         placed = place_document(geo, busy, surface, d, near, rng, why)
                     if placed is None:
@@ -1056,14 +1083,18 @@ def main(argv):
                 print(f"{name}: no scene left for any document; the run goes on with the images with no document", flush=True)
                 exhausted.add(kind); missed[f"{kind}: no scene left"] += 1
                 continue
-            doc_used[d["source"]] += 1
             sc = scenes[i]
             q, win, info = placed
             out, fx, fy = cut_window(img, win)
-            qo = (q - win[:2]) * [fx, fy]
-            label = canonical(qo / [out.shape[1], out.shape[0]])
-            out = compose(out, sc, d, qo, rng)
-            info["predicted_inset_px224"] = predicted_inset_px224(qo, d, out.shape[1], out.shape[0])
+            if kind == "doc":
+                doc_used[d["source"]] += 1
+                qo = (q - win[:2]) * [fx, fy]
+                label = canonical(qo / [out.shape[1], out.shape[0]])
+                out = compose(out, sc, d, qo, rng)
+                info["predicted_inset_px224"] = predicted_inset_px224(qo, d, out.shape[1], out.shape[0])
+            else:                                        # nothing pasted: the window only
+                label, info = None, {"area": None, "window_document": d["file"]}
+                d = None
         else:
             while True:
                 i = draw.pick(range(len(scenes)), no_room)
