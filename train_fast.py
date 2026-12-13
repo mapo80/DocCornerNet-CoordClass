@@ -361,6 +361,9 @@ def usable_iou(pred_coords, gt_coords, scores, has_doc):
 
 
 SMALL_DOC_AREA, MEDIUM_DOC_AREA = 0.10, 0.20       # --small_doc_repeat: area bands, fraction of the frame
+# --small_doc_repeat: the folders of the dataset with real photos (val_synth is all synthetic), and the start of the
+# names of the synthetic images of the dataset (synthdoc_*, synthempty_* in train; synthdocval_* in val_synth).
+REAL_FOLDERS, DATASET_SYNTHETIC = ("train", "val", "validation"), "synth"
 
 
 def label_areas(coords, has_doc):
@@ -371,15 +374,32 @@ def label_areas(coords, has_doc):
     return np.where(np.asarray(has_doc).reshape(-1) != 0, area, 0.0)
 
 
-def small_doc_repeats(coords, has_doc, names, k):
+def real_photos(names, source, dataset_dir=None):
     """
-    --small_doc_repeat K: how many times each training sample appears in an epoch. Real documents under 10% of
-    the frame K times, between 10% and 20% round(sqrt(K)) times (halfway, on a log scale, between 1 and K), every
-    other sample once. Synthetic images (file name containing "synth", as every synthetic image of the dataset and
-    of the v2.1 extra folders is named) are not repeated: the option is about the few small real photos.
+    --small_doc_repeat: whether each training row (`names`, in the order of the arrays) is a real photo. A row is
+    real if it is read from the folder train, val or validation of the dataset, and its name is not that of a
+    synthetic image of the dataset (synthdoc_*, in train). Every row of val_synth and of the subfolders of
+    --extra_data is generated (synthetic scenes, real photos with the document replaced), whatever its name.
+    source: the split folder every row is read from (--train_split), or with --train_list {name: folder} as
+    read_name_lists gives it, the folders as absolute paths (dataset_dir: the dataset, --hf_dataset).
+    """
+    if isinstance(source, str):
+        from_real = np.full(len(names), source in REAL_FOLDERS)
+    else:
+        real_dirs = {str((Path(dataset_dir) / f).resolve()) for f in REAL_FOLDERS}
+        from_real = np.array([source[n] in real_dirs for n in names], bool)
+    return from_real & np.array([not n.startswith(DATASET_SYNTHETIC) for n in names], bool)
+
+
+def small_doc_repeats(coords, has_doc, real, k):
+    """
+    --small_doc_repeat K: how many times each training sample appears in an epoch. Real photos (`real`, from
+    real_photos) of a document under 10% of the frame K times, between 10% and 20% round(sqrt(K)) times (halfway,
+    on a log scale, between 1 and K), every other sample once: the generated images are not repeated, the option is
+    about the few small real photos.
     """
     area = label_areas(coords, has_doc)
-    real = np.array(["synth" not in n for n in names]) & (np.asarray(has_doc).reshape(-1) != 0)
+    real = np.asarray(real, bool) & (np.asarray(has_doc).reshape(-1) != 0)
     counts = np.ones(len(area), np.int64)
     counts[real & (area >= SMALL_DOC_AREA) & (area < MEDIUM_DOC_AREA)] = int(round(np.sqrt(k)))
     counts[real & (area < SMALL_DOC_AREA)] = k
@@ -832,9 +852,11 @@ def build_fast_parser():
                              "that clip the corners to the frame (about 13%% of the documents per epoch) and keep their "
                              "order whatever the rotation did." + temporary)
     parser.add_argument("--small_doc_repeat", type=int, default=1,
-                        help="K: in every training epoch the real documents under 10%% of the frame appear K times and "
-                             "those between 10%% and 20%% round(sqrt(K)) times, each copy augmented on its own; the epoch "
-                             "grows accordingly. Synthetic images and validation untouched. 1 = off." + temporary)
+                        help="K: in every training epoch the real photos of a document under 10%% of the frame appear K "
+                             "times and those between 10%% and 20%% round(sqrt(K)) times, each copy augmented on its own; "
+                             "the epoch grows accordingly. Real: a row of the folders train, val (validation) of the "
+                             "dataset not named synth*; the rows of val_synth and of --extra_data are generated and seen "
+                             "once. Validation untouched. 1 = off." + temporary)
     parser.set_defaults(num_workers=CPUS)
     return parser
 
@@ -915,7 +937,8 @@ def main():
                                       "documents": int(np.sum(train_has_doc)), "names_sha256": names_digest(loaded)}
     repeats, n_epoch = None, n_train
     if args.small_doc_repeat > 1:                                                     # --small_doc_repeat
-        repeats = small_doc_repeats(train_coords, train_has_doc, loaded, args.small_doc_repeat)
+        real = real_photos(loaded, train_names if args.train_list else args.train_split, args.hf_dataset)
+        repeats = small_doc_repeats(train_coords, train_has_doc, real, args.small_doc_repeat)
         n_epoch = int(repeats.sum())
         bands = {f"x{c}": int(np.sum(repeats == c)) for c in sorted(set(repeats.tolist()))}
         run["data"]["splits"]["train"]["small_doc_repeat"] = {"samples_per_epoch": n_epoch, "rows_by_repeat": bands}

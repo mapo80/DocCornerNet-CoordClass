@@ -425,9 +425,10 @@ def centred_square(area):
 def test_small_doc_repeat():
     """
     --small_doc_repeat 4: in one training epoch every real document under 10% of the frame is seen 4 times, every
-    one between 10% and 20% twice (round(sqrt(4))), the others, the synthetic small documents and the empty scenes
-    once; the copies are augmented each on its own; validation is unchanged; train_fast.py trains the longer epoch
-    (steps of the epoch and config.json) with the hard samples on.
+    one between 10% and 20% twice (round(sqrt(4))), the others, the synthetic small documents of the dataset
+    (synthdoc_*, in its train folder) and the empty scenes once; the copies are augmented each on its own;
+    validation is unchanged; train_fast.py trains the longer epoch (steps of the epoch and config.json) with the
+    hard samples on. Split folders, no lists: test_small_doc_repeat_generated has the rows of --extra_data.
     """
     import contextlib
     import io
@@ -442,7 +443,7 @@ def test_small_doc_repeat():
         for band, areas in bands.items():
             for a in areas:
                 labels.append(centred_square(a)), band_of.append(band), names.append(f"real_{len(names):04d}.jpg")
-        labels.append(centred_square(0.05)), band_of.append("synthetic small"), names.append(f"trainsynthdoc_{r:06d}.jpg")
+        labels.append(centred_square(0.05)), band_of.append("synthetic small"), names.append(f"synthdoc_{r:06d}.jpg")
         labels.append([0.0] * 8), band_of.append("empty"), names.append(f"negative_{r:06d}.jpg")
     coords, band_of = np.array(labels, np.float32), np.array(band_of)
     has_doc = (band_of != "empty").astype(np.float32)
@@ -451,8 +452,7 @@ def test_small_doc_repeat():
 
     def epoch_counts(repeat):
         """How many times each band is seen in one training epoch of make_dataset, per sample of the band."""
-        counts = getattr(F, "small_doc_repeats", None)
-        repeats = counts(coords, has_doc, names, repeat) if counts and repeat > 1 else None
+        repeats = F.small_doc_repeats(coords, has_doc, F.real_photos(names, "train"), repeat) if repeat > 1 else None
         tf.random.set_seed(0)
         ds = F.make_dataset(images, coords, has_doc, 1, training=True, **({"repeats": repeats} if repeats is not None else {}))
         seen = np.bincount(np.concatenate([b[0].numpy().reshape(-1) for b in ds]), minlength=n)
@@ -506,8 +506,81 @@ def test_small_doc_repeat():
             f"{rows} rows, {steps} steps of 4 per epoch, record {recorded}")
 
 
+def test_small_doc_repeat_generated():
+    """
+    --small_doc_repeat 4 with --train_list and --extra_data: only the real photos are repeated, the rows read from
+    the folders train and val of the dataset whose name is not that of a synthetic image of the dataset. Every row
+    of a subfolder of --extra_data is generated and seen once, whatever its name: a real photo with the document
+    replaced (trainsubstdoc_*, no "synth" in it), a synthetic scene, a subfolder called train; so is every row of
+    the val_synth folder of the dataset and every synthdoc_* of its train folder. The list is in another order
+    than the arrays: each row is judged by its own name.
+    """
+    import contextlib
+    import io
+    import json
+    import shutil
+    import tempfile
+    from pathlib import Path
+    k = 4
+    rows = {  # folder (ds/ the dataset, extra/ --extra_data): [(name, area, times seen in one epoch)]
+        "ds/train": [("real_000000.jpg", 0.05, k), ("real_000001.jpg", 0.15, 2), ("real_000002.jpg", 0.5, 1),
+                     ("synthdoc_000000.jpg", 0.05, 1)],
+        "ds/val": [("valreal_000000.jpg", 0.05, k)],
+        "ds/val_synth": [("synthdocval_000000.jpg", 0.05, 1)],
+        "extra/train_subst": [("trainsubstdoc_000001.jpg", 0.05, 1), ("trainsubstdoc_000002.jpg", 0.15, 1)],
+        "extra/train_synth": [("trainsynthdoc_000000.jpg", 0.05, 1)],
+        "extra/train": [("photo_000000.jpg", 0.05, 1)],
+    }
+    want = {n: times for listed in rows.values() for n, _, times in listed}
+    tmp = Path(tempfile.mkdtemp(prefix="test_small_gen_"))
+    validation = [f"valsrc_{i:06d}.jpg" for i in range(8)]                    # --val_list, in the val folder too
+    for i, (folder, listed) in enumerate(rows.items()):
+        listed = listed + [(n, 0.05, None) for n in validation if folder == "ds/val"]
+        write_images(tmp / folder, "x", [(64, 48)] * len(listed), i, [centred_square(a) for _, a, _ in listed],
+                     [n for n, _, _ in listed])
+    train_list, val_list = tmp / "train.txt", tmp / "val.txt"
+    train_list.write_text("\n".join(sorted(want, reverse=True)) + "\n")      # not the order of the arrays
+    val_list.write_text("\n".join(validation) + "\n")
+    argv = ["train_fast.py", "--hf_dataset", str(tmp / "ds"), "--extra_data", str(tmp / "extra"),
+            "--train_list", str(train_list), "--val_list", str(val_list), "--output_dir", str(tmp / "runs"),
+            "--experiment_name", "small", "--epochs", "1", "--backbone", "mobilenetv2", "--alpha", "0.35",
+            "--backbone_weights", "none", "--img_size", "64", "--num_bins", "64", "--fpn_ch", "16", "--simcc_ch", "32",
+            "--batch_size", "4", "--accumulation_steps", "2", "--warmup_epochs", "1", "--num_workers", "1", "--augment",
+            "--small_doc_repeat", str(k)]
+    tf.keras.backend.clear_session()
+    saved, sys.argv = sys.argv, argv
+    log = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(log), contextlib.redirect_stderr(io.StringIO()):
+            F.main()
+    except SystemExit as exc:
+        raise AssertionError(f"train_fast.py --small_doc_repeat {k} with lists and --extra_data refused (exit {exc.code})")
+    finally:
+        sys.argv = saved
+    n_rows, steps, n_val = map(int, re.search(r"Train: (\d+) images, (\d+) steps of 4\. Val: (\d+) images", log.getvalue()).groups())
+    recorded = json.loads((tmp / "runs" / "small" / "config.json").read_text())["run"]["data"]["splits"]["train"].get("small_doc_repeat")
+    epoch = sum(want.values())
+    bands = {f"x{c}": sum(1 for t in want.values() if t == c) for c in sorted(set(want.values()))}
+    expected = {"samples_per_epoch": epoch, "rows_by_repeat": bands}
+    try:
+        assert (n_rows, steps, n_val, recorded) == (len(want), epoch // 4, 8, expected), \
+            f"train_fast.py: {n_rows} rows, {steps} steps of 4, {n_val} validation images, record {recorded}; " \
+            f"want {len(want)}, {epoch // 4}, 8, {expected}"
+        # row by row, as main judges them: names in the order of the arrays, each with the folder of its list entry
+        args = F.build_fast_parser().parse_args(argv[1:])
+        train_names, _ = F.read_name_lists(args.train_list, args.val_list, args.hf_dataset, args.extra_data)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            _, coords, has_doc, loaded = F.load_split(args, "train", args.train_split, names=train_names)
+        got = dict(zip(loaded, F.small_doc_repeats(coords, has_doc, F.real_photos(loaded, train_names, args.hf_dataset), k).tolist()))
+        assert got == want, f"times seen per row {got}, want {want}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return f"{len(want)} listed rows, {epoch} samples per epoch, record {recorded}; row by row as wanted"
+
+
 TESTS = {"d13": test_d13_photometry_before_normalization, "d2": test_d2_edge_target, "d5": test_d5_loss_on_exported_path,
-         "d3": test_d3_one_resize, "d1": test_d1_d18_one_geometry, "recipe": test_recipe_variables, "small": test_small_doc_repeat}
+         "d3": test_d3_one_resize, "d1": test_d1_d18_one_geometry, "recipe": test_recipe_variables, "small": test_small_doc_repeat,
+         "small_gen": test_small_doc_repeat_generated}
 
 if __name__ == "__main__":
     wanted = sys.argv[1:] or list(TESTS)

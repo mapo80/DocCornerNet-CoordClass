@@ -30,8 +30,9 @@
 #                      app does (frame at 720 px, then antialiased bilinear); a cache folder of its own
 #   FIX_GEOMETRY=1     D1 and D18, --fix_geometry: rotation, perspective and flip as one transform of image and corners,
 #                      redrawn rather than clipping a corner to the frame; corners back in the order convention
-#   SMALL_DOC_REPEAT=K --small_doc_repeat K: in every training epoch the real documents under 10% of the frame appear
-#                      K times, those between 10% and 20% round(sqrt(K)) times (unset or 1: the recipe as it was)
+#   SMALL_DOC_REPEAT=K --small_doc_repeat K: in every training epoch the real photos (folders train and val of the
+#                      dataset, not synthdoc_*; never the rows of --extra_data) of a document under 10% of the frame
+#                      appear K times, those between 10% and 20% round(sqrt(K)) times (unset or 1: the recipe as it was)
 #
 # Every option that decides the result is written out, defaults included, as in the config.json of the
 # production run (v2_recipe_224_r2, A40). Not passed: --num_workers (loading speed only; it was 8 there) and
@@ -40,7 +41,7 @@
 # from was not recorded: here the backbone starts from the ImageNet weights. The log goes to
 # <output_dir>/<experiment_name>.log as well as to the terminal.
 set -euo pipefail
-[ $# -ge 3 ] || { sed -n '2,41p' "$0"; exit 1; }
+[ $# -ge 3 ] || { sed -n '2,42p' "$0"; exit 1; }
 DS=$1; OUT=$2; NAME=$3; shift 3
 SIZE=224
 if [ $# -gt 0 ] && [[ $1 != -* ]]; then SIZE=$1; shift; fi
