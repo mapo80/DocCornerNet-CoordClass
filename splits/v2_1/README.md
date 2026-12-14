@@ -302,3 +302,14 @@ CACHE_DIR=<cache> bash train_recipe.sh "$DS" <runs> <name> 224                  
 EXTRA_DATA="$EXTRA" CACHE_DIR=<cache> bash train_recipe.sh "$DS" <runs> <name> 224   # $EXTRA elsewhere than next to $DS
 SPLITS=original CACHE_DIR=<cache> bash train_recipe.sh "$DS" <runs> <name> 224    # folders train/val, as r2
 ```
+
+## Lists of the candidate model, calibration set
+
+- `crit28/`: the training and validation lists of the candidate model `mask_order_crit70` (the base list of
+  `variants/train_subst_oldsynth_smallsynth.txt`, 28 small real cards moved in from `val` and `control`, 801 substituted
+  photos of `<extra>/train_handsubst`); `crit28/README.md` says what they are and what they cost, `../check_crit28.py` checks them.
+- `calibration/`: the 500 real photos of the clean int8 calibration set (no relative in `val`, `control` or `test_clean`):
+  `names.txt`, `manifest.json` (with `rows_sha256`); `../make_calibration.py <dataset_dir> <out_dir>` rebuilds the folder
+  that `export_recipe.sh` takes as its dataset.
+
+The steps from a clean machine to the delivered files are in `REPRODUCE.md` at the top of the repository.
