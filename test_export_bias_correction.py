@@ -205,6 +205,26 @@ def test_units():
     raise AssertionError("a MobileNetV3 model was not refused")
 
 
+def test_units_slim():
+    """
+    The slim model (score_from c4): its backbone stops at the expansion of block 13, so the nodes corrected are the 40
+    that exist (Conv1, expanded_conv, blocks 1-12 whole, the expand of block 13), with no out_relu; the full model
+    keeps its 52.
+    """
+    import export_tflite_int8 as X
+    tf.keras.backend.clear_session()
+    m = M.create_model(backbone="mobilenetv2", alpha=0.35, backbone_weights=None, fpn_ch=32, simcc_ch=96, img_size=224,
+                       num_bins=224, score_from="c4", score_ch=96)
+    units = X.bias_correction_units(m)
+    names = {l.name for l in m.layers}
+    assert len(units) == 40, f"{len(units)} nodes"
+    for out, bn, src, relu6 in units:
+        assert out in names and bn in names and (src is None or src in names), (out, bn, src)
+    assert units[-1] == ("block_13_expand_relu", "block_13_expand_BN", "block_12_add", True), units[-1]
+    assert not any(u[0] == "out_relu" for u in units)
+    return "40 nodes, from Conv1_relu to block_13_expand_relu"
+
+
 def test_off():
     """
     Without BIAS_CORRECTION export_recipe.sh writes the file of the code before, byte for byte (BC_BEFORE_SHA256), and
@@ -255,7 +275,7 @@ def test_on():
     return summary
 
 
-TESTS = {"units": test_units, "off": test_off, "on": test_on}
+TESTS = {"units": test_units, "units_slim": test_units_slim, "off": test_off, "on": test_on}
 
 if __name__ == "__main__":
     wanted = sys.argv[1:] or list(TESTS)

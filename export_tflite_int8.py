@@ -596,7 +596,8 @@ def bias_correction_units(model: keras.Model):
     """
     The nodes --bias_correction corrects: every conv(+BN)(+ReLU6) of the MobileNetV2 backbone (Conv1, expanded_conv,
     expand/depthwise/project of blocks 1-16, Conv_1), as (layer of its output, its BatchNormalization, the layer it reads
-    or None for the model input, ReLU6 after it). Raises ValueError for a model without that backbone.
+    or None for the model input, ReLU6 after it). A backbone cut short (score_from c4: it ends at the expansion of
+    block 13) gives the nodes it has. Raises ValueError for a model without that backbone.
     """
     names = {layer.name for layer in model.layers}
     units = [("Conv1_relu", "bn_Conv1", None, True),
@@ -611,10 +612,10 @@ def bias_correction_units(model: keras.Model):
         prev = p + "add" if p + "add" in names else p + "project_BN"
         block += 1
     units.append(("out_relu", "Conv_1_bn", prev, True))
-    missing = sorted({n for u in units for n in u[:3] if n is not None} - names)
+    missing = sorted({n for u in units[:3] for n in u[:3] if n is not None} - names)
     if missing or block == 1:
         raise ValueError(f"--bias_correction needs the MobileNetV2 backbone (layers missing: {missing[:5]})")
-    return units
+    return [u for u in units if all(n is None or n in names for n in u[:3])]
 
 
 def _tflite_tensor(interpreter, layer: str):
