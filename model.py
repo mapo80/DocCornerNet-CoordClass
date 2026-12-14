@@ -792,6 +792,42 @@ class CornerGAU(layers.Layer):
         return config
 
 
+STEM_NOISE_LAYER = "expanded_conv_depthwise_relu"   # the output of the first depthwise node of MobileNetV2: where the int8 conversion loses its accuracy
+STEM_NOISE_MAX = 0.2
+
+
+@register_keras_serializable(package="doccorner")
+class StemNoiseReLU6(layers.ReLU):
+    """
+    --stem_noise: a ReLU6 that, in TRAINING only, adds zero-mean Gaussian noise of standard deviation stem_noise to its output and clips back to
+    [0, 6], so that the network learns not to amplify an error on this tensor (the rounding of the first depthwise node of the int8 model). With
+    training=False or None it is the ReLU6 it replaces, the same layer name and no variable: the weights files, the inference model and the exports
+    (which build the model without the option) are those of a model without it. The noise is drawn in the layer's dtype (float16 under mixed
+    precision) with tf.random.normal: a new draw per call, also when XLA compiles the step.
+    """
+
+    def __init__(self, max_value=6.0, stem_noise=0.0, **kwargs):
+        super().__init__(max_value=max_value, **kwargs)
+        self.stem_noise = float(stem_noise)
+
+    def call(self, inputs, training=None):
+        x = super().call(inputs)
+        if not training:
+            return x
+        noise = tf.random.normal(tf.shape(x), stddev=self.stem_noise, dtype=x.dtype)
+        return tf.clip_by_value(x + noise, 0.0, self.max_value)
+
+    def get_config(self):
+        return {**super().get_config(), "stem_noise": self.stem_noise}
+
+
+def _check_stem_noise(stem_noise, backbone_key):
+    if not 0.0 <= stem_noise <= STEM_NOISE_MAX:          # also False for nan
+        raise ValueError(f"stem_noise {stem_noise}: 0 (off) or a standard deviation in (0, {STEM_NOISE_MAX}]")
+    if stem_noise > 0 and backbone_key not in {"mobilenetv2", "mobilenet_v2", "mnetv2"}:
+        raise ValueError(f"stem_noise acts on {STEM_NOISE_LAYER}, the first depthwise node of MobileNetV2: it needs backbone mobilenetv2")
+
+
 def _get_feature_layers(backbone, img_size: int):
     """
     Extract multi-scale feature layers from a conv backbone.
@@ -844,8 +880,10 @@ def _build_backbone(
     backbone_minimalistic: bool,
     backbone_include_preprocessing: bool,
     backbone_nonfused_hardswish: bool = False,
+    stem_noise: float = 0.0,
 ) -> keras.Model:
     backbone_key = backbone.strip().lower().replace("-", "_")
+    _check_stem_noise(stem_noise, backbone_key)
 
     if backbone_key in {"mobilenetv3_small", "mobilenet_v3_small", "mnetv3_small"}:
         if bool(backbone_nonfused_hardswish):
@@ -922,6 +960,29 @@ def _build_backbone(
             input_tensor = x
         else:
             input_tensor = inp
+        if stem_noise > 0:
+            # The block builder of Keras calls layers.ReLU(6.0, name=...): in that module alone, for the duration of the build, the ReLU6 of the
+            # first depthwise node is the noisy one (same name, no weight, same graph); every other layer is the Keras one.
+            import keras.src.applications.mobilenet_v2 as _mv2
+
+            keras_layers = _mv2.layers
+
+            class _Layers:
+                def __getattr__(self, name):
+                    return getattr(keras_layers, name)
+
+                @staticmethod
+                def ReLU(*args, **kwargs):
+                    if kwargs.get("name") == STEM_NOISE_LAYER:
+                        return StemNoiseReLU6(*args, stem_noise=stem_noise, **kwargs)
+                    return keras_layers.ReLU(*args, **kwargs)
+
+            _mv2.layers = _Layers()
+            try:
+                return keras.applications.MobileNetV2(
+                    input_tensor=input_tensor, include_top=False, weights=backbone_weights, alpha=alpha)
+            finally:
+                _mv2.layers = keras_layers
         return keras.applications.MobileNetV2(
             input_tensor=input_tensor,
             include_top=False,
@@ -1009,6 +1070,7 @@ def build_doccorner_simcc_v3(
     score_pool: str = "avg",
     aux_mask: bool = False,
     score_mask_impl: str = "add",
+    stem_noise: float = 0.0,
 ):
     """
     Build DocCornerNetV3 model with correct SimCC (MMPose style).
@@ -1052,6 +1114,9 @@ def build_doccorner_simcc_v3(
         score_mask_impl: How score_pool 'avg_mask' adds w_m x max to the score of C5, the same value either way: 'add'
             (training: Dense score_mask_gain, then Add) or 'fc' (the int8 export: ScoreMaskSum, one FULLY_CONNECTED on
             [score, max], which XNNPACK delegates whatever w_m).
+        stem_noise: Training only (train_fast.py --stem_noise): 0 (off, the model as it was) or a standard deviation in (0, 0.2]; the ReLU6
+            expanded_conv_depthwise_relu of MobileNetV2 becomes StemNoiseReLU6, which adds Gaussian noise of that deviation in training mode
+            and is the same ReLU6 otherwise (same layer name, no weight: weights files and exports are those of a model without it).
 
     Returns:
         Keras Model with outputs dict
@@ -1072,6 +1137,7 @@ def build_doccorner_simcc_v3(
         backbone_minimalistic=backbone_minimalistic,
         backbone_include_preprocessing=backbone_include_preprocessing,
         backbone_nonfused_hardswish=backbone_nonfused_hardswish,
+        stem_noise=stem_noise,
     )
 
     # CSPNeXt uses its own input tensor (from keras_cv_attention_models)
@@ -1333,6 +1399,7 @@ def create_model(
     score_pool: str = "avg",
     aux_mask: bool = False,
     score_mask_impl: str = "add",
+    stem_noise: float = 0.0,
 ):
     """
     Factory function to create DocCornerNetV3 training model with SimCC.
@@ -1359,6 +1426,7 @@ def create_model(
         score_pool: Pooling of the presence output ('avg', 'avgmax', 'avgmax_fine', 'avg_mask'; see build_doccorner_simcc_v3)
         aux_mask: Output of the document mask, for the loss of training alone (see build_doccorner_simcc_v3)
         score_mask_impl: 'add' (training) or 'fc' (int8 export) for score_pool 'avg_mask' (see build_doccorner_simcc_v3)
+        stem_noise: Noise of training on the first depthwise node of MobileNetV2, 0 = off (see build_doccorner_simcc_v3)
 
     Returns:
         DocCornerNetV3 Keras Model (training version)
@@ -1390,6 +1458,7 @@ def create_model(
         score_pool=score_pool,
         aux_mask=aux_mask,
         score_mask_impl=score_mask_impl,
+        stem_noise=stem_noise,
     )
 
 

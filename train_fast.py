@@ -69,6 +69,9 @@ sample as it was; labels, mask target and the teacher's view follow; with --doc_
 crop (train_recipe.sh: BORDER_CROPS; test_border_crops.py). --gray P: with probability P the sample is turned to grayscale (Rec. 601
 luma in the three channels), the first step of the photometric augmentation, before the normalization and before brightness,
 contrast and saturation (train_recipe.sh: GRAY).
+--stem_noise SIGMA: in training only, Gaussian noise of standard deviation SIGMA on the output of expanded_conv_depthwise_relu (model.StemNoiseReLU6,
+the first depthwise node of MobileNetV2, where the int8 conversion loses its accuracy); the layer is the same ReLU6 in inference mode and has no
+weight, so the EMA validation, the weights files and the exports are those of a model without it (train_recipe.sh: STEM_NOISE; test_stem_noise.py).
 
 Extra options: --log_every, --cache_dir, --seed, --train_list, --val_list, --extra_data, --lr_drops (with --lr_schedule
 drops, temporary: the LR reduced after fixed epochs, not from the validation), and two whose best value depends on the GPU
@@ -253,7 +256,7 @@ def rows_named(folder, wanted):
     return rows
 
 
-def read_name_lists(train_path, val_path, dataset_dir, extra_dir=None):
+def read_name_lists(train_path, val_path, dataset_dir, extra_dir=None, val_in_train=False):
     """
     The file names of --train_list and --val_list, each with the folder it is read from ({name: folder}). In
     the files: one name per line, blank lines ignored, order irrelevant.
@@ -263,6 +266,7 @@ def read_name_lists(train_path, val_path, dataset_dir, extra_dir=None):
     not ignored. A name twice in a list, or in both lists, is refused too; so is a listed name that is a row of
     two folders with different contents (bytes, labels, any column). The same row in two folders is read once,
     from the first. Only the file name column of the shards is read, and the rows of the names in two folders.
+    val_in_train (--val_in_train): a name may be in both lists (the validation documents are trained on); the other checks hold.
     """
     if extra_dir is not None and not extra_folders(extra_dir):
         raise ValueError(f"--extra_data: no subfolder of {extra_dir} holds parquet shards")
@@ -285,8 +289,9 @@ def read_name_lists(train_path, val_path, dataset_dir, extra_dir=None):
                              f"{', '.join(map(folder_label, folders))}: {shown}")
         lists[option] = names
     both = sorted(set(lists["--train_list"]) & set(lists["--val_list"]))
-    if both:
-        raise ValueError(f"{len(both)} names are in --train_list and in --val_list: {', '.join(both[:5])}")
+    if both and not val_in_train:
+        raise ValueError(f"{len(both)} names are in --train_list and in --val_list ({', '.join(both[:5])}): the validation would be a copy of "
+                         "the training; --val_in_train allows it, knowing that the validation numbers are then no check")
     shared = {n for names in lists.values() for n in names if len(found[n]) > 1}
     if shared:
         rows = {folder: rows_named(folder, shared) for folder in sorted({f for n in shared for f in found[n]})}
@@ -1191,7 +1196,7 @@ def build_model(args):
         fpn_ch=args.fpn_ch, simcc_ch=args.simcc_ch, img_size=args.img_size, num_bins=args.num_bins, tau=args.tau,
         use_gau=args.use_gau, gau_hidden_dim=args.gau_hidden_dim, fc_expansion_dim=args.fc_expansion_dim,
         score_from=args.score_from, score_ch=args.score_ch, score_depth=args.score_depth,
-        score_pool=args.score_pool, aux_mask=args.aux_mask,
+        score_pool=args.score_pool, aux_mask=args.aux_mask, stem_noise=args.stem_noise,
     )
 
 
@@ -1240,6 +1245,7 @@ def load_teacher(run_dir):
         if key in config:
             setattr(args, key, config[key])
     args.backbone_weights = None                                  # the weights come from the file
+    args.stem_noise = 0.0                                         # training-only noise: the teacher runs in inference mode, without the layer
     model = build_model(args)
     model.load_weights(str(folder / TEACHER_WEIGHTS))
     model.trainable = False
@@ -1361,6 +1367,17 @@ def build_fast_parser():
     parser.add_argument("--gray", type=float, default=0.0,
                         help="P (0 to 1; 0 = off): with probability P a training sample is turned to grayscale (Rec. 601 luma 0.299 R + 0.587 G + "
                              "0.114 B in the three channels), before the ImageNet normalization and before brightness, contrast and saturation")
+    parser.add_argument("--val_in_train", action="store_true",
+                        help="With --train_list and --val_list: a name may be in both (the documents of validation are also trained on: the validation "
+                             "numbers during training are then no check of the model, only a check that it runs). Without it a name in both lists is refused. "
+                             "For splits/v2_1/crit28_valdocs, where the official weights are those of the last epoch and validation only reads the "
+                             "empty scenes for the presence threshold")
+    parser.add_argument("--stem_noise", type=float, default=0.0,
+                        help="SIGMA (0 = off, else in (0, 0.2]): in training only, zero-mean Gaussian noise of standard deviation SIGMA is added to the "
+                             "output of expanded_conv_depthwise_relu (first depthwise node of MobileNetV2, 16 channels at alpha 0.35, after its ReLU6, "
+                             "then clipped back to [0, 6]), the tensor where the int8 conversion loses its accuracy, so that the network learns not to "
+                             "amplify an error there. Inference, validation (EMA), inference model and exports are those of a model without it "
+                             "(same layer name, no weight). MobileNetV2 only. Proposed: 0.025")
     schedule = parser._option_string_actions["--lr_schedule"]       # an option of train_ultra.py: one more value here
     schedule.choices = [*schedule.choices, "drops"]
     schedule.help += "; 'drops': reduced at the epochs of --lr_drops"
@@ -1394,6 +1411,8 @@ def main():
         parser.error("--train_list and --val_list go together (one list without the other would mix a list and a split)")
     if args.train_list and not local_dataset:
         parser.error("--train_list and --val_list need --hf_dataset with a local dataset folder")
+    if args.val_in_train and not args.train_list:
+        parser.error("--val_in_train needs --train_list and --val_list: it allows a name in both")
     if args.extra_data and not args.train_list:
         parser.error("--extra_data needs --train_list and --val_list: it only adds rows that the lists can name")
     if args.extra_data and not Path(args.extra_data).is_dir():
@@ -1445,6 +1464,10 @@ def main():
         parser.error("--border_crops with --mixup_alpha: a mixed image has two documents, none to cut")
     if not 0.0 <= args.gray <= 1.0:
         parser.error(f"--gray {args.gray}: a probability between 0 (off) and 1")
+    if not 0.0 <= args.stem_noise <= 0.2:
+        parser.error(f"--stem_noise {args.stem_noise}: 0 (off) or a standard deviation in (0, 0.2]")
+    if args.stem_noise > 0 and args.backbone != "mobilenetv2":
+        parser.error(f"--stem_noise acts on the first depthwise node of MobileNetV2: it needs --backbone mobilenetv2, not {args.backbone}")
     if args.fix_edge_target and args.label_smoothing > 0:
         parser.error("--fix_edge_target makes the expected bin equal to the label; the uniform part of --label_smoothing would move it again")
     if (args.lr_schedule == "drops") != (args.lr_drops is not None):
@@ -1458,7 +1481,7 @@ def main():
     train_names = val_names = None
     if args.train_list:
         try:
-            train_names, val_names = read_name_lists(args.train_list, args.val_list, args.hf_dataset, args.extra_data)
+            train_names, val_names = read_name_lists(args.train_list, args.val_list, args.hf_dataset, args.extra_data, args.val_in_train)
         except ValueError as exc:
             parser.error(str(exc))
 
@@ -1591,6 +1614,10 @@ def main():
         print(f"--doc_crops {args.doc_crops}: a training sample is replaced by a crop around its document with this probability", flush=True)
     if args.border_crops > 0:
         print(f"--border_crops {args.border_crops}: a training sample with a document is replaced by a crop whose border cuts it with this probability", flush=True)
+    if args.val_in_train:
+        print("--val_in_train: the validation documents are in the training list; the validation numbers are no check of the model", flush=True)
+    if args.stem_noise > 0:
+        print(f"--stem_noise {args.stem_noise}: Gaussian noise of this standard deviation on the output of expanded_conv_depthwise_relu in training only", flush=True)
     if args.gray > 0:
         print(f"--gray {args.gray}: a training sample is turned to grayscale with this probability", flush=True)
     if args.augment_size:

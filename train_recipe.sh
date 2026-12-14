@@ -56,6 +56,14 @@
 #   --mixup_alpha. 0 or unset: the recipe as it was. Proposed: 0.25.
 #   GRAY=P (--gray, from 0 to 1): with probability P a training sample is turned to grayscale (Rec. 601 luma in the three channels),
 #   before the normalization and before brightness, contrast and saturation. 0 or unset: the recipe as it was. Proposed: 0.15.
+#   VAL_IN_TRAIN=1 (--val_in_train): TRAIN_LIST may hold names of VAL_LIST (splits/v2_1/crit28_valdocs: the validation documents are trained on, so the
+#   validation numbers of the log are no check of the model; the presence threshold is read on the empty scenes, which stay out of training). Without
+#   it a name in both lists is refused. Needs lists (not SPLITS=original). 0 or unset: the recipe as it was.
+#   STEM_NOISE=S (--stem_noise, 0 or from above 0 to 0.2): in training only, zero-mean Gaussian noise of standard deviation S on the output of
+#   expanded_conv_depthwise_relu (the first depthwise node of MobileNetV2, after its ReLU6, clipped back to [0, 6]): the tensor where the int8
+#   conversion loses its accuracy, so that the network learns not to amplify an error there. In inference (validation with the EMA, inference
+#   model, exports) the layer is the same ReLU6 and has no weight: weights files and the int8 graph are those of a run without it. 0 or unset:
+#   the recipe as it was. Proposed: 0.025.
 #   SEED (default 0), CACHE_DIR (default <output_dir>/cache).
 #   The remaining arguments go to train_fast.py and win over the recipe.
 #
@@ -156,6 +164,10 @@ case $SPLITS in
        DATA_ARGS=(--train_list "$TRAIN_LIST" --val_list "$VAL_LIST"
                   --extra_data "$EXTRA_DATA") ;;
 esac
+if on VAL_IN_TRAIN; then
+    [ "$SPLITS" != original ] || { echo "VAL_IN_TRAIN needs lists (SPLITS=original has none)"; exit 1; }
+    DATA_ARGS+=(--val_in_train)
+fi
 KD_ARGS=()
 if [ -n "${AUGMENT_SIZE+set}" ]; then
     [[ $AUGMENT_SIZE =~ ^[1-9][0-9]*$ ]] && [ "$AUGMENT_SIZE" -gt "$SIZE" ] \
@@ -186,6 +198,11 @@ probability WORST_CORNER --worst_corner
 probability DOC_CROPS --doc_crops
 probability BORDER_CROPS --border_crops
 probability GRAY --gray
+if [ -n "${STEM_NOISE+set}" ]; then
+    [[ $STEM_NOISE =~ ^(0|0\.[0-9]+)$ ]] && awk -v v="$STEM_NOISE" 'BEGIN { exit !(v <= 0.2) }' \
+        || { echo "STEM_NOISE must be a number from 0 to 0.2"; exit 1; }
+    [[ $STEM_NOISE =~ ^0(\.0+)?$ ]] || EXP_ARGS+=(--stem_noise "$STEM_NOISE")
+fi
 LR_ARGS=(--lr_schedule plateau)
 [ -z "${LR_DROPS:-}" ] || LR_ARGS=(--lr_schedule drops --lr_drops "$LR_DROPS")
 
