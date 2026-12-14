@@ -8,9 +8,11 @@
 #   MODEL=production (default) or slim: slim has no GAU and no FC expansion, and its backbone ends at
 #   stride 16; the document-presence output reads that level through a small block of its own. About 37%
 #   of the weights.
-#   SCORE_POOL=avg, avgmax or avgmax_fine: --score_pool, what the document-presence output reads of C5 (avg its
-#   mean; avgmax its mean and its max; avgmax_fine those and the max of C4 through a 1x1 convolution to 32
-#   channels); unset: the recipe as it was (avg). With MODEL=slim only avg.
+#   SCORE_POOL=avg, avgmax, avgmax_fine or avg_mask: --score_pool, what the document-presence output reads of C5
+#   (avg its mean; avgmax its mean and its max; avgmax_fine those and the max of C4 through a 1x1 convolution to 32
+#   channels; avg_mask its mean plus w_m times the max of the logit of the mask of AUX_MASK, which it needs: the
+#   branch of the mask then stays in the inference model and the export); unset: the recipe as it was (avg). With
+#   MODEL=slim only avg.
 #   SPLITS=v2_1 (default): train and validation are the lists splits/v2_1/train.txt and val.txt (whole groups
 #   of related images, no copy of a validation image in training; see splits/v2_1/README.md). Their synthetic
 #   validation images are in the folder EXTRA_DATA (default: DocCornerDataset_<SPLITS>_extra next to
@@ -18,6 +20,10 @@
 #   production run v2_recipe_224_r2 was trained.
 #   TRAIN_LIST (temporary, for the experiments of splits/v2_1/variants/): another training list instead of
 #   splits/<SPLITS>/train.txt, a path absolute or relative to this folder; refused with SPLITS=original.
+#   VAL_LIST (temporary, for experiments): the same for validation, instead of splits/<SPLITS>/val.txt.
+#   LR_DROPS=37,44,51,58,65 (temporary, for experiments): --lr_schedule drops --lr_drops <epochs> instead of
+#   --lr_schedule plateau: the LR times --lr_factor after each of those epochs (from 1, as the log), whatever the
+#   validation does, so that two runs share the sequence of LR; unset: the recipe as it was.
 #   SEED (default 0), CACHE_DIR (default <output_dir>/cache).
 #   The remaining arguments go to train_fast.py and win over the recipe.
 #
@@ -43,7 +49,8 @@
 #                      for the corners; the corner losses keep the samples hard for the corners
 #   AUX_MASK=1         "gradino 4: maschera ausiliaria solo in training", --aux_mask: a 1x1 convolution on the FPN level of
 #                      stride 8 (28x28) learns which cells the document covers (the label after the augmentation); the loss
-#                      adds 0.10 x a BCE balanced between the cells inside and outside. Inference model and export without it
+#                      adds 0.10 x a BCE balanced between the cells inside and outside. Inference model and export without it,
+#                      unless SCORE_POOL=avg_mask reads it
 #
 # Every option that decides the result is written out, defaults included, as in the config.json of the
 # production run (v2_recipe_224_r2, A40). Not passed: --num_workers (loading speed only; it was 8 there) and
@@ -52,7 +59,7 @@
 # from was not recorded: here the backbone starts from the ImageNet weights. The log goes to
 # <output_dir>/<experiment_name>.log as well as to the terminal.
 set -euo pipefail
-[ $# -ge 3 ] || { sed -n '2,53p' "$0"; exit 1; }
+[ $# -ge 3 ] || { sed -n '2,60p' "$0"; exit 1; }
 DS=$1; OUT=$2; NAME=$3; shift 3
 SIZE=224
 if [ $# -gt 0 ] && [[ $1 != -* ]]; then SIZE=$1; shift; fi
@@ -65,9 +72,11 @@ case ${MODEL:-production} in
 esac
 if [ -n "${SCORE_POOL+set}" ]; then
     case $SCORE_POOL in
-        avg|avgmax|avgmax_fine) ;;
-        *) echo "SCORE_POOL must be avg, avgmax or avgmax_fine"; exit 1 ;;
+        avg|avgmax|avgmax_fine|avg_mask) ;;
+        *) echo "SCORE_POOL must be avg, avgmax, avgmax_fine or avg_mask"; exit 1 ;;
     esac
+    [ "$SCORE_POOL" != avg_mask ] || [ "${AUX_MASK:-0}" = 1 ] \
+        || { echo "SCORE_POOL=avg_mask reads the mask of AUX_MASK: it needs AUX_MASK=1"; exit 1; }
     [ "${MODEL:-production}" = production ] || [ "$SCORE_POOL" = avg ] \
         || { echo "SCORE_POOL=$SCORE_POOL needs MODEL=production (slim reads C4 through a block of its own)"; exit 1; }
     MODEL_ARGS+=(--score_pool "$SCORE_POOL")
@@ -93,17 +102,22 @@ if on FIX_NO_GAU; then
 fi
 SPLITS=${SPLITS:-v2_1}
 case $SPLITS in
-    original) [ -z "${TRAIN_LIST:-}" ] || { echo "TRAIN_LIST needs a SPLITS with lists"; exit 1; }
+    original) [ -z "${TRAIN_LIST:-}${VAL_LIST:-}" ] || { echo "TRAIN_LIST and VAL_LIST need a SPLITS with lists"; exit 1; }
               DATA_ARGS=(--train_split train --val_split validation) ;;
     *) [ -f "$HERE/splits/$SPLITS/train.txt" ] || { echo "no lists in $HERE/splits/$SPLITS"; exit 1; }
        TRAIN_LIST=${TRAIN_LIST:-splits/$SPLITS/train.txt}
        [[ $TRAIN_LIST == /* ]] || TRAIN_LIST=$HERE/$TRAIN_LIST
        [ -f "$TRAIN_LIST" ] || { echo "no file $TRAIN_LIST (TRAIN_LIST)"; exit 1; }
+       VAL_LIST=${VAL_LIST:-splits/$SPLITS/val.txt}
+       [[ $VAL_LIST == /* ]] || VAL_LIST=$HERE/$VAL_LIST
+       [ -f "$VAL_LIST" ] || { echo "no file $VAL_LIST (VAL_LIST)"; exit 1; }
        EXTRA_DATA=${EXTRA_DATA:-$(dirname "$DS")/DocCornerDataset_${SPLITS}_extra}
        [ -d "$EXTRA_DATA" ] || { echo "no folder $EXTRA_DATA: the lists of splits/$SPLITS name its rows (set EXTRA_DATA)"; exit 1; }
-       DATA_ARGS=(--train_list "$TRAIN_LIST" --val_list "$HERE/splits/$SPLITS/val.txt"
+       DATA_ARGS=(--train_list "$TRAIN_LIST" --val_list "$VAL_LIST"
                   --extra_data "$EXTRA_DATA") ;;
 esac
+LR_ARGS=(--lr_schedule plateau)
+[ -z "${LR_DROPS:-}" ] || LR_ARGS=(--lr_schedule drops --lr_drops "$LR_DROPS")
 
 mkdir -p "$OUT"
 python -u "$HERE/train_fast.py" \
@@ -115,7 +129,7 @@ python -u "$HERE/train_fast.py" \
     "${MODEL_ARGS[@]}" \
     --sigma_px 3.0 --w_simcc 1.0 --w_coord 0.5 --w_score 0.5 --label_smoothing 0.0 \
     --batch_size 64 --accumulation_steps 4 --epochs 100 --lr 0.0003 --weight_decay 0.0001 --warmup_epochs 5 \
-    --lr_schedule plateau --patience 20 --lr_patience 7 --lr_factor 0.5 --min_lr 1e-06 \
+    "${LR_ARGS[@]}" --patience 20 --lr_patience 7 --lr_factor 0.5 --min_lr 1e-06 \
     --augment --rotation_range 10.0 --perspective_intensity 0.03 --mixup_alpha 0.0 --ema_decay 0.999 \
     --hard_mining --hard_mining_score --hard_mining_weight 2.5 --hard_mining_threshold 12.0 \
     --hard_mining_top_k 0.0 --hard_mining_start 0.15 \

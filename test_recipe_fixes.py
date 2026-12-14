@@ -3,8 +3,9 @@ The corrections of "gradino 1" (geometry and conventions), one temporary option 
 of train_recipe.sh each, written before the code that does them (red on the code before, green after). Each test
 measures the defect on the recipe as it is and checks that the option removes it; the options are set on the
 parsed arguments, so on code that does not know an option the test runs the old behaviour and fails with its
-numbers. The same for --small_doc_repeat and --presence_mining (D24, PRESENCE_MINING), and for the weights of the
-epochs kept in checkpoints/ (ckpt). CPU, generated data, a few minutes.
+numbers. The same for --small_doc_repeat and --presence_mining (D24, PRESENCE_MINING), for the weights of the
+epochs kept in checkpoints/ (ckpt) and for the experiment options --lr_drops (LR_DROPS) and VAL_LIST. CPU, generated
+data, a few minutes.
 
     python test_recipe_fixes.py            # every test
     python test_recipe_fixes.py d13 d2     # only those
@@ -149,9 +150,9 @@ RECIPE_VARIABLES = {
 }
 
 
-def recipe_command(env):
-    """The arguments train_recipe.sh passes to train_fast.py with the variables `env`: a stand-in `python` on the
-    PATH writes them down instead of training."""
+def recipe_command(env, *extra):
+    """The arguments train_recipe.sh passes to train_fast.py with the variables `env` (SPLITS=original unless given)
+    and the arguments `extra` after its own: a stand-in `python` on the PATH writes them down instead of training."""
     import subprocess
     import tempfile
     tmp = os.path.join(tempfile.gettempdir(), "test_recipe_fixes")       # the same folder every time: it is in the command
@@ -161,10 +162,11 @@ def recipe_command(env):
         f.write('#!/bin/sh\nshift 2\nfor a in "$@"; do printf "%s\\n" "$a"; done > "$ARGS_OUT"\n')
     os.chmod(fake, 0o755)
     out = os.path.join(tmp, "args.txt")
-    env = {**{k: v for k, v in os.environ.items() if not k.startswith("FIX_") and k not in ("SMALL_DOC_REPEAT", "PRESENCE_MINING", "AUX_MASK", "SCORE_POOL", "MODEL")}, **env,
-           "PATH": f"{tmp}:{os.environ['PATH']}", "ARGS_OUT": out, "SPLITS": "original"}
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("FIX_") and k not in ("SMALL_DOC_REPEAT", "PRESENCE_MINING", "AUX_MASK", "SCORE_POOL", "MODEL",
+                                                                                          "LR_DROPS", "TRAIN_LIST", "VAL_LIST", "EXTRA_DATA")},
+           "SPLITS": "original", **env, "PATH": f"{tmp}:{os.environ['PATH']}", "ARGS_OUT": out}
     subprocess.run(["bash", os.path.join(HERE, "train_recipe.sh"), os.path.join(tmp, "ds"), os.path.join(tmp, "out"),
-                    "name"], env=env, check=True, capture_output=True)
+                    "name", *extra], env=env, check=True, capture_output=True)
     with open(out) as f:
         return f.read().splitlines()
 
@@ -174,7 +176,10 @@ def test_recipe_variables():
     train_recipe.sh: each FIX_ variable, PRESENCE_MINING and AUX_MASK =1 changes the command line of train_fast.py by its option
     alone, and the result is accepted by train_fast.py; with no variable (or =0) the command is the recipe as it was,
     with no temporary option. SMALL_DOC_REPEAT=K adds --small_doc_repeat K, =1 nothing. SCORE_POOL=<pooling> adds
-    --score_pool <pooling> to the model options; refused with MODEL=slim unless avg.
+    --score_pool <pooling> to the model options; refused with MODEL=slim unless avg. SCORE_POOL=avg_mask only with
+    AUX_MASK=1 (and MODEL=production). LR_DROPS=<epochs> puts --lr_schedule drops --lr_drops <epochs> in the place of
+    --lr_schedule plateau, and the arguments after the recipe's still win. VAL_LIST=<file> (absolute or relative to the
+    recipe folder) is the --val_list instead of splits/<SPLITS>/val.txt; refused when missing and with SPLITS=original.
     """
     base = recipe_command({})
     assert not [a for a in base if a.startswith("--fix_") or a in ("--presence_mining", "--aux_mask")], f"temporary options in the plain recipe: {base}"
@@ -219,6 +224,53 @@ def test_recipe_variables():
         except Exception:
             pool_refused.append(bad)
     assert len(pool_refused) == 3, f"SCORE_POOL refused only {pool_refused}"
+    # SCORE_POOL=avg_mask reads the mask of AUX_MASK: with AUX_MASK=1 both options, without it (or with MODEL=slim) refused
+    with_mask = recipe_command({"AUX_MASK": "1"})
+    got = recipe_command({"SCORE_POOL": "avg_mask", "AUX_MASK": "1"})
+    at = with_mask.index("--fc_expansion_dim") + 2
+    assert got == with_mask[:at] + ["--score_pool", "avg_mask"] + with_mask[at:], \
+        f"SCORE_POOL=avg_mask AUX_MASK=1: added {[a for a in got if a not in base]}"
+    parsed = parser.parse_args(got)
+    assert parsed.score_pool == "avg_mask" and parsed.aux_mask, f"SCORE_POOL=avg_mask AUX_MASK=1 parsed as {parsed.score_pool}, {parsed.aux_mask}"
+    mask_refused = []
+    for bad in ({"SCORE_POOL": "avg_mask"}, {"SCORE_POOL": "avg_mask", "AUX_MASK": "0"},
+                {"MODEL": "slim", "SCORE_POOL": "avg_mask", "AUX_MASK": "1"}):
+        try:
+            recipe_command(bad)
+        except Exception:
+            mask_refused.append(bad)
+    assert len(mask_refused) == 3, f"SCORE_POOL=avg_mask refused only {mask_refused}"
+    # LR_DROPS=<epochs>: the reductions at those epochs instead of the plateau, in its place; empty: the recipe as it was
+    got = recipe_command({"LR_DROPS": "37,44,51,58,65"})
+    at = base.index("--lr_schedule")
+    assert got == base[:at] + ["--lr_schedule", "drops", "--lr_drops", "37,44,51,58,65"] + base[at + 2:], \
+        f"LR_DROPS=37,44,51,58,65: added {[a for a in got if a not in base]}, removed {[a for a in base if a not in got]}"
+    parsed = parser.parse_args(got)
+    assert (parsed.lr_schedule, parsed.lr_drops) == ("drops", [37, 44, 51, 58, 65]), f"LR_DROPS parsed as {parsed.lr_schedule}, {parsed.lr_drops}"
+    assert recipe_command({"LR_DROPS": ""}) == base, "LR_DROPS= (empty) changed the command"
+    tail = parser.parse_args(recipe_command({"LR_DROPS": "37"}, "--lr_drops", "40,50"))
+    assert tail.lr_drops == [40, 50], f"LR_DROPS=37 with --lr_drops 40,50 after the recipe: {tail.lr_drops}"
+    # VAL_LIST=<file>: another validation list, absolute or relative to the recipe folder; refused with SPLITS=original
+    import tempfile
+    tmp = os.path.join(tempfile.gettempdir(), "test_recipe_fixes")
+    other = os.path.join(tmp, "val_other.txt")
+    with open(other, "w") as f:
+        f.write("x.jpg\n")
+    lists = {"SPLITS": "v2_1", "EXTRA_DATA": tmp}
+    plain = recipe_command(lists)
+    at = plain.index("--val_list") + 1
+    assert plain[at] == os.path.join(HERE, "splits", "v2_1", "val.txt"), f"SPLITS=v2_1: --val_list {plain[at]}"
+    for value, path in ((other, other), ("splits/v2_1/control.txt", os.path.join(HERE, "splits", "v2_1", "control.txt"))):
+        got = recipe_command({**lists, "VAL_LIST": value})
+        assert got == plain[:at] + [path] + plain[at + 1:], \
+            f"VAL_LIST={value}: added {[a for a in got if a not in plain]}, removed {[a for a in plain if a not in got]}"
+    val_refused = []
+    for bad in ({**lists, "VAL_LIST": os.path.join(tmp, "missing.txt")}, {"VAL_LIST": other}):
+        try:
+            recipe_command(bad)
+        except Exception:
+            val_refused.append(bad)
+    assert len(val_refused) == 2, f"VAL_LIST refused only {val_refused}"
     # FIX_CORNER_ORDER=1 with FIX_GEOMETRY=1: train_fast.py refuses the pair (the second reorders the corners already)
     import contextlib
     import io
@@ -237,7 +289,10 @@ def test_recipe_variables():
     return (f"{len(base)} arguments in the plain recipe; " + ", ".join(f"{v}=1 -> +{a} -{r}" for v, (a, r) in RECIPE_VARIABLES.items())
             + "; SMALL_DOC_REPEAT=4 -> +['--small_doc_repeat', '4'], =1 nothing, 0/x/-2 refused; "
             + "SCORE_POOL=avg/avgmax/avgmax_fine -> +['--score_pool', <pooling>] after the model options, max/empty refused, "
-            + "with MODEL=slim only avg; "
+            + "with MODEL=slim only avg; SCORE_POOL=avg_mask with AUX_MASK=1 -> +['--score_pool', 'avg_mask'] and --aux_mask, "
+            + "refused without AUX_MASK=1 and with MODEL=slim; "
+            + "LR_DROPS=37,44,51,58,65 -> --lr_schedule drops --lr_drops 37,44,51,58,65 in place of --lr_schedule plateau, "
+            + "a later --lr_drops wins; VAL_LIST absolute or relative -> --val_list <file>, missing or with SPLITS=original refused; "
             + f"FIX_GEOMETRY=1 with FIX_CORNER_ORDER=1 refused by train_fast.py: {err.getvalue().strip().splitlines()[-1]}")
 
 
@@ -960,11 +1015,83 @@ def test_epoch_checkpoints():
             f"in {moved}; with against without checkpoints, equal bit for bit: {same}")
 
 
+def test_lr_drops():
+    """
+    train_fast.py --lr_schedule drops --lr_drops 3, on 4 epochs with 1 of warmup and --lr_patience 0, with a validation
+    that gets worse after epoch 1 (the usable IoU of epoch k is 1/k): the LR of each epoch is 3e-4, 3e-4, 3e-4, 1.5e-4,
+    the reduction logged after epoch 3, the epochs in config.json, best model still epoch 1. The same run with the plateau
+    (control) reduces the LR after every epoch without a new best. Refused: one of the two options without the other,
+    epochs not increasing, not whole, inside the warmup or beyond --epochs.
+    """
+    import contextlib
+    import io
+    import json
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    def run(*argv):
+        tf.keras.backend.clear_session()
+        saved, sys.argv, out, err = sys.argv, ["train_fast.py", *argv], io.StringIO(), io.StringIO()
+        code = 0
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                F.main()
+        except SystemExit as exc:
+            code = exc.code
+        finally:
+            sys.argv = saved
+        return code, out.getvalue(), err.getvalue().strip().splitlines()[-1] if err.getvalue().strip() else ""
+
+    refused = {}
+    for bad in (["--lr_drops", "37"], ["--lr_schedule", "drops"], ["--lr_schedule", "drops", "--lr_drops", "44,37"],
+                ["--lr_schedule", "drops", "--lr_drops", "37,37"], ["--lr_schedule", "drops", "--lr_drops", "37.5"],
+                ["--lr_schedule", "drops", "--lr_drops", "4"], ["--lr_schedule", "drops", "--lr_drops", "71"]):
+        code, _, err = run("--hf_dataset", "x", "--output_dir", "x", "--epochs", "70", "--warmup_epochs", "5", *bad)
+        refused[" ".join(bad)] = (code, err)
+    assert all(c == 2 and "--lr_drops" in e and "unrecognized" not in e and "invalid choice" not in e for c, e in refused.values()), \
+        f"refusals: {refused}"
+
+    tmp = Path(tempfile.mkdtemp(prefix="test_lr_drops_"))
+    write_images(tmp / "ds" / "train", "trainsrc", [(64, 48)] * 12, 0, [centred_square(a) for a in np.linspace(0.1, 0.9, 12)])
+    write_images(tmp / "ds" / "val", "valsrc", [(64, 48)] * 8, 1, [centred_square(0.3)] * 8, empty=(6, 7))
+    validate = F.FastLoop.validate
+
+    def worse(self, *a, **k):                         # usable IoU 1, 1/2, 1/3, ...: one best, then no improvement
+        losses, metrics = validate(self, *a, **k)
+        worse.calls += 1
+        return losses, {**metrics, "usable_iou": 1.0 / worse.calls}
+
+    def lr_run(name, *schedule):
+        worse.calls = 0
+        code, log, err = run("--hf_dataset", str(tmp / "ds"), "--output_dir", str(tmp / "runs"), "--experiment_name", name,
+                             "--epochs", "4", "--backbone", "mobilenetv2", "--alpha", "0.35", "--backbone_weights", "none",
+                             "--img_size", "64", "--num_bins", "64", "--fpn_ch", "16", "--simcc_ch", "32", "--batch_size", "4",
+                             "--accumulation_steps", "2", "--warmup_epochs", "1", "--num_workers", "1", "--val_split", "val",
+                             "--lr", "3e-4", "--lr_factor", "0.5", "--lr_patience", "0", "--patience", "10", *schedule)
+        assert code == 0, f"train_fast.py {' '.join(schedule)}: exit {code}, {err}"
+        config = json.loads((tmp / "runs" / name / "config.json").read_text())
+        return (re.findall(r"Epoch +\d+/4 \| LR=(\S+)", log), re.findall(r"Reduced LR to (\S+)", log),
+                log.count("New best usable IoU"), (config["lr_schedule"], config["lr_drops"]))
+
+    try:
+        F.FastLoop.validate = worse
+        drops = lr_run("drops", "--lr_schedule", "drops", "--lr_drops", "3")
+        plateau = lr_run("plateau", "--lr_schedule", "plateau")
+    finally:
+        F.FastLoop.validate = validate
+        shutil.rmtree(tmp, ignore_errors=True)
+    summary = (f"drops 3: LR {drops[0]}, reductions {drops[1]}, {drops[2]} best, config {drops[3]}; "
+               f"plateau (control): LR {plateau[0]}, reductions {plateau[1]}, config {plateau[3]}")
+    assert drops == (["3.0e-04", "3.0e-04", "3.0e-04", "1.5e-04"], ["1.50e-04"], 1, ("drops", [3])), summary
+    assert plateau == (["3.0e-04", "3.0e-04", "1.5e-04", "7.5e-05"], ["1.50e-04", "7.50e-05", "3.75e-05"], 1, ("plateau", None)), summary
+    return summary + "; refused: " + "; ".join(f"{k}: {e}" for k, (_, e) in refused.items())
+
 TESTS = {"d13": test_d13_photometry_before_normalization, "d2": test_d2_edge_target, "d5": test_d5_loss_on_exported_path,
          "d3": test_d3_one_resize, "d1": test_d1_d18_one_geometry, "d23": test_d23_corner_order,
          "recipe": test_recipe_variables, "small": test_small_doc_repeat,
          "small_gen": test_small_doc_repeat_generated, "d24": test_d24_presence_mining,
-         "d24_run": test_d24_presence_mining_run, "ckpt": test_epoch_checkpoints}
+         "d24_run": test_d24_presence_mining_run, "ckpt": test_epoch_checkpoints, "lr_drops": test_lr_drops}
 
 if __name__ == "__main__":
     wanted = sys.argv[1:] or list(TESTS)

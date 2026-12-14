@@ -42,10 +42,12 @@ correction of "gradino 1" each, off by default (train_recipe.sh: FIX_* variables
 SMALL_DOC_REPEAT). --presence_mining, temporary too: the presence loss weighs the samples hard for presence, not those
 hard for the corners (train_recipe.sh: PRESENCE_MINING). --aux_mask (an option of train_ultra.py, temporary too): a
 loss of training alone on where the document is, logged as the mask loss of each epoch; the inference model and the
-exports are those without it (train_recipe.sh: AUX_MASK; test_aux_mask.py).
+exports are those without it (train_recipe.sh: AUX_MASK; test_aux_mask.py), unless --score_pool avg_mask, whose presence
+output reads the max of the mask: then they keep the branch (not the map as an output) and each epoch logs w_m, the
+weight of that max (training and EMA value; history.json: w_m, w_m_ema).
 
-Extra options: --log_every, --cache_dir, --seed, --train_list, --val_list, --extra_data, and two whose best value
-depends on the GPU
+Extra options: --log_every, --cache_dir, --seed, --train_list, --val_list, --extra_data, --lr_drops (with --lr_schedule
+drops, temporary: the LR reduced after fixed epochs, not from the validation), and two whose best value depends on the GPU
 (bench_speed.sh measures them; the result is the same, test_train_speed.py):
   --jit                 compile the step with XLA. A step is some 5,000 small operations per batch and
                         10,000 more when the optimizer is applied; compiled, they are one block. On a CPU
@@ -125,6 +127,7 @@ from train_ultra import (
     load_dataset_fast,
     load_hf_dataset_to_numpy,
 )
+from model import score_mask_gain
 
 OHEM_EMA_ALPHA = 0.3        # HardSampleTracker default in train_ultra.py
 # --presence_mining: a sample is hard for presence when its smoothed presence error |has_doc - sigmoid(logit)| is at
@@ -794,6 +797,16 @@ class FastLoop:
         steps_done = max(float(s[6]), 1.0)
         return [float(v) / steps_done for v in [*s[:6], *s[7:]]], steps_done * batch_size / (time.time() - start)
 
+    def mask_gain(self):
+        """--score_pool avg_mask: w_m, the training value and the averaged one (the training value without EMA)."""
+        live = score_mask_gain(self.model)
+        if self.ema is None:
+            return live, live
+        # read after validate, whose ema_apply has written every pending update
+        path = self.model.get_layer("score_mask_gain").kernel.path
+        index = next(i for i, w in enumerate(self.model.trainable_weights) if w.path == path)
+        return live, float(self.ema[index].numpy().reshape(-1)[0])
+
     def validate(self, dataset, steps, coords_np, has_doc_np, desc="  Val  "):
         """Validation with the EMA weights when enabled. Returns (four mean losses, metrics dict)."""
         if self.ema is not None:
@@ -848,6 +861,25 @@ def export_best(model, output_dir):
 def loop_group(args):
     """Batches delivered together to one graph call."""
     return min(args.batches_per_call or args.accumulation_steps, args.accumulation_steps)
+
+
+def epoch_lr(args, epoch, lr):
+    """The learning rate of epoch `epoch` (from 0), `lr` that of the epoch before: the warmup, then the cosine, or with
+    --lr_schedule drops lr times --lr_factor (not under --min_lr) after each epoch of --lr_drops (counted from 1, as the
+    log), as the plateau would have reduced it there. The plateau changes it at the end of an epoch, from the validation."""
+    if epoch < args.warmup_epochs:
+        return args.lr * (epoch + 1) / args.warmup_epochs
+    if args.lr_schedule == "cosine":
+        progress = (epoch - args.warmup_epochs) / (args.epochs - args.warmup_epochs)
+        return args.min_lr + 0.5 * (args.lr - args.min_lr) * (1 + np.cos(np.pi * progress))
+    if args.lr_schedule == "drops" and epoch in args.lr_drops:     # epoch from 0 = the epoch from 1 that just ended
+        return max(lr * args.lr_factor, args.min_lr)
+    return lr
+
+
+def epoch_list(text):
+    """--lr_drops: epochs separated by commas."""
+    return [int(e) for e in text.split(",")]
 
 
 def load_init_weights(model, args, output_dir):
@@ -951,6 +983,14 @@ def build_fast_parser():
                              "the corner error. Otherwise it weighs the samples hard for the corners (an empty scene taken "
                              "for a document is never hard). The corner losses keep the samples hard for the corners. Needs "
                              "--hard_mining and --hard_mining_score." + temporary)
+    schedule = parser._option_string_actions["--lr_schedule"]       # an option of train_ultra.py: one more value here
+    schedule.choices = [*schedule.choices, "drops"]
+    schedule.help += "; 'drops': reduced at the epochs of --lr_drops"
+    parser.add_argument("--lr_drops", type=epoch_list, default=None,
+                        help="With --lr_schedule drops: epochs (from 1, as the log, increasing, e.g. 37,44,51) after which "
+                             "the LR is multiplied by --lr_factor (not under --min_lr), whatever the validation does: two "
+                             "runs then share the sequence of LR. Best model and early stopping unchanged. Temporary option, "
+                             "for experiments")
     parser.set_defaults(num_workers=CPUS)
     return parser
 
@@ -989,8 +1029,16 @@ def main():
                      "on the presence loss")
     if args.aux_mask and args.mixup_alpha > 0:
         parser.error("--aux_mask with --mixup_alpha: a mixed image has two documents and its mixed corners no mask")
+    if args.score_pool == "avg_mask" and not args.aux_mask:
+        parser.error("--score_pool avg_mask reads the document mask: it needs --aux_mask")
     if args.fix_edge_target and args.label_smoothing > 0:
         parser.error("--fix_edge_target makes the expected bin equal to the label; the uniform part of --label_smoothing would move it again")
+    if (args.lr_schedule == "drops") != (args.lr_drops is not None):
+        parser.error("--lr_schedule drops and --lr_drops go together")
+    if args.lr_drops is not None and not (args.lr_drops == sorted(set(args.lr_drops))
+                                          and max(1, args.warmup_epochs) <= args.lr_drops[0] and args.lr_drops[-1] <= args.epochs):
+        parser.error(f"--lr_drops {','.join(map(str, args.lr_drops))}: increasing epochs from {max(1, args.warmup_epochs)} "
+                     f"(the warmup sets the LR of its epochs) to --epochs {args.epochs}")
     if args.data_root is not None and args.val_split == "validation":
         args.val_split = "val"
     train_names = val_names = None
@@ -1124,13 +1172,11 @@ def main():
     for epoch in range(args.epochs):
         epoch_start = time.time()
 
-        if epoch < args.warmup_epochs:
-            current_lr = args.lr * (epoch + 1) / args.warmup_epochs
-            optimizer.learning_rate.assign(current_lr)
-        elif args.lr_schedule == "cosine":
-            progress = (epoch - args.warmup_epochs) / (args.epochs - args.warmup_epochs)
-            current_lr = args.min_lr + 0.5 * (args.lr - args.min_lr) * (1 + np.cos(np.pi * progress))
-            optimizer.learning_rate.assign(current_lr)
+        lr = epoch_lr(args, epoch, current_lr)
+        if args.lr_schedule == "drops" and epoch >= args.warmup_epochs and lr < current_lr:   # not the first warmup step
+            print(f"  -> Reduced LR to {lr:.2e} (--lr_drops)", flush=True)
+        current_lr = lr
+        optimizer.learning_rate.assign(current_lr)
 
         status = f"Epoch {epoch + 1}/{args.epochs}"
         if args.hard_mining:
@@ -1164,10 +1210,15 @@ def main():
             n_hard, avg_err = loop.hard_stats()
             print(f"           OHEM: {n_hard} hard samples (avg err: {avg_err:.1f}px){presence_text(presence)} "
                   f"[{'ACTIVE' if epoch >= hard_start_epoch else 'inactive'}]", flush=True)
+        w_m = loop.mask_gain() if args.score_pool == "avg_mask" else None
+        if w_m is not None:
+            print(f"           w_m={w_m[0]:.6f} (EMA {w_m[1]:.6f}): score_mask_gain, the weight of the max of the mask", flush=True)
 
         history["train"].append(dict(zip(["loss", "loss_simcc", "loss_coord", "loss_score", "iou", "corner_err_px", "loss_mask"], train_avg)))
         if presence is not None:
             history["train"][-1].update(zip(["presence_hard", "presence_hard_documents", "presence_hard_empty"], presence))
+        if w_m is not None:
+            history["train"][-1].update(w_m=w_m[0], w_m_ema=w_m[1])
         history["val"].append({**dict(zip(["loss", "loss_simcc", "loss_coord", "loss_score"], val_losses)), **val_metrics,
                                "epoch_time_s": epoch_time, "train_img_per_s": train_rate})
 

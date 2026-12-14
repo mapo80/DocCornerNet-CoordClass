@@ -218,6 +218,39 @@ square = np.array([.2, .2, .8, .2, .8, .8, .2, .8], np.float32)
 u = F.usable_iou(np.stack([square] * 4), np.stack([square, square, square * 0, square * 0]), np.array([.9, .1, .1, .9]), np.array([1, 1, 0, 0]))
 check("usable IoU: a document found counts its IoU, a document missed 0, an empty scene 1 if recognised", abs(u - 0.5) < 1e-6, f"{u:.3f}")
 
+# The LR of each epoch. --lr_schedule drops: as logged ("Epoch NN/70 | LR=...") by the plateau runs of reference with
+# the same reductions, runs/gradino6/mask_order70_s0 (after epochs 37, 44, 51, 58, 65) and _s2 (after 37 and 69).
+# Warmup, plateau (whose reductions come from the validation, in main) and cosine as the loop computed them before.
+def lr_sequence(*extra):
+    a = F.build_fast_parser().parse_args(["--hf_dataset", "x", "--epochs", "70", "--lr", "3e-4", "--lr_factor", "0.5",
+                                          "--warmup_epochs", "5", *extra])
+    lrs, lr = [], a.lr
+    for e in range(a.epochs):
+        lr = F.epoch_lr(a, e, lr)
+        lrs.append(lr)
+    return a, lrs
+
+warm = [("6.0e-05", 1), ("1.2e-04", 1), ("1.8e-04", 1), ("2.4e-04", 1), ("3.0e-04", 33)]
+references = {"37,44,51,58,65": warm + [("1.5e-04", 7), ("7.5e-05", 7), ("3.7e-05", 7), ("1.9e-05", 7), ("9.4e-06", 5)],
+              "37,69": warm + [("1.5e-04", 32), ("7.5e-05", 1)]}
+for drops, runs in references.items():
+    try:
+        got = [f"{lr:.1e}" for lr in lr_sequence("--lr_schedule", "drops", "--lr_drops", drops)[1]]
+    except (Exception, SystemExit) as exc:
+        got = repr(exc)
+    check(f"--lr_drops {drops}: the LR of each epoch as logged by the reference run", got == [lr for lr, n in runs for _ in range(n)],
+          ", ".join(f"{e + 1}: {lr}" for e, lr in enumerate(got) if e == 0 or lr != got[e - 1]) if isinstance(got, list) else got)
+for schedule in ("plateau", "cosine"):
+    try:
+        a, got = lr_sequence("--lr_schedule", schedule)
+        before = [a.lr * (e + 1) / a.warmup_epochs if e < a.warmup_epochs else a.lr if schedule == "plateau" else
+                  a.min_lr + 0.5 * (a.lr - a.min_lr) * (1 + np.cos(np.pi * ((e - a.warmup_epochs) / (a.epochs - a.warmup_epochs))))
+                  for e in range(a.epochs)]
+        same = got == before
+    except (Exception, SystemExit) as exc:
+        same = repr(exc)
+    check(f"--lr_schedule {schedule}: the LR of each epoch as before --lr_drops", same is True, "" if same is True else str(same))
+
 # ---------------------------------------------------------------- 5. platform
 # On an NVIDIA GPU the devices exist as soon as train_ultra is imported (it creates tensors while it loads):
 # from then on set_memory_growth is refused ("Physical devices cannot be modified after being initialized").

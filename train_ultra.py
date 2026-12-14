@@ -1118,7 +1118,7 @@ class EMAModel:
 # Training logic
 # ============================================================================
 
-from model import create_model, create_inference_model
+from model import create_model, create_inference_model, score_mask_gain
 from losses import edge_exact_targets, gaussian_1d_targets
 from metrics import ValidationMetrics
 from dataset import tf_augment_batch
@@ -1733,15 +1733,18 @@ def build_parser():
     parser.add_argument("--score_ch", type=int, default=0,
                         help="Channels of a stride-2 separable convolution placed before the pooling of the "
                              "document-presence output (0: none, the output reads the backbone level as it is)")
-    parser.add_argument("--score_pool", type=str, default="avg", choices=["avg", "avgmax", "avgmax_fine"],
+    parser.add_argument("--score_pool", type=str, default="avg", choices=["avg", "avgmax", "avgmax_fine", "avg_mask"],
                         help="What the document-presence output reads of C5: avg its mean; avgmax its mean and its max; "
-                             "avgmax_fine those and the max of C4 after a 1x1 convolution to 32 channels "
-                             "(not avg: only with --score_from c5 and --score_ch 0)")
+                             "avgmax_fine those and the max of C4 after a 1x1 convolution to 32 channels; avg_mask its mean, "
+                             "plus w_m (one weight, from zero) times the max of the logit of the document mask of --aux_mask, "
+                             "read without moving it; the branch of the mask stays in the inference model and the exports "
+                             "(not avg: only with --score_from c5 and --score_ch 0; avg_mask only with --aux_mask)")
     parser.add_argument("--aux_mask", action="store_true",
                         help="A supervision of training alone: a 1x1 convolution on the FPN level of stride 8 predicts the "
                              "cells the document covers (the label quadrilateral after the augmentation), and the loss adds "
                              f"{AUX_MASK_WEIGHT} (AUX_MASK_WEIGHT) times a binary cross-entropy balanced between the cells "
-                             "inside and outside. The inference model and the exports leave the branch out. Not with "
+                             "inside and outside. The inference model and the exports leave the branch out (unless "
+                             "--score_pool avg_mask reads it). Not with "
                              "--mixup_alpha. Temporary option: trained alone against the base; when the experiment decides, "
                              "the winner becomes the only behaviour and the option is removed")
 
@@ -1826,6 +1829,8 @@ def main():
         parser.error("--output_dir is required for training")
     if args.aux_mask and args.mixup_alpha > 0:
         parser.error("--aux_mask with --mixup_alpha: a mixed image has two documents and its mixed corners no mask")
+    if args.score_pool == "avg_mask" and not args.aux_mask:
+        parser.error("--score_pool avg_mask reads the document mask: it needs --aux_mask")
 
     # Auto-detect val_split name for local datasets
     if args.data_root is not None and args.val_split == "validation":
@@ -2353,6 +2358,9 @@ def main():
             f"cls_f1={val_metrics['cls_f1']:.3f}",
             flush=True,
         )
+        w_m = score_mask_gain(model)                     # --score_pool avg_mask: the weight of the max of the mask
+        if w_m is not None:
+            print(f"           w_m={w_m:.6f} (score_mask_gain, training weights)", flush=True)
 
         # Hard mining stats
         if args.hard_mining:
@@ -2370,6 +2378,7 @@ def main():
             "loss_score": avg_train_score,
             "iou": avg_train_iou,
             "corner_err_px": avg_train_err,
+            **({"w_m": w_m} if w_m is not None else {}),
         })
         history["val"].append({
             "loss": avg_val_loss,

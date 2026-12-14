@@ -5,6 +5,9 @@ AUX_MASK_WEIGHT times a balanced binary cross-entropy against the mask of the la
 augmentation. It teaches the shared features where the document is, whatever the order of the corners. The inference
 model and every export leave the branch out: same outputs, same nodes, same XNNPACK delegation. Written before the
 option (red on the code before, green after). CPU; the export and run tests take a few minutes.
+With --score_pool avg_mask the presence output reads the max of the mask (test_score_pool.py): the branch stays in the
+inference model and the export, the map is not an output (tests mask_*, written before that value; AVG_MASK_RUN: a run
+with --aux_mask, default mask_order70_s0 of gradino 6).
 
     python test_aux_mask.py              # every test
     python test_aux_mask.py square off   # only those
@@ -542,9 +545,209 @@ def test_compiled_and_mixed():
     return "; ".join(f"{k}: mask loss {v[1]:.6f}, mask_logit {v[2]}, sums and weights finite {v[3]}" for k, v in out.items())
 
 
+# ---------------------------------------------------------------------------------------------------
+# --score_pool avg_mask: the presence output reads the max of the mask, so the branch stays in inference and export
+def ops_of(path):
+    import collections
+    it = tf.lite.Interpreter(model_path=str(path), experimental_op_resolver_type=tf.lite.experimental.OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES)
+    it.allocate_tensors()
+    return collections.Counter(o["op_name"] for o in it._get_ops_details())
+
+
+def test_avg_mask_inference():
+    """
+    --score_pool avg_mask, w_m = 0.5: the inference model keeps aux_mask_conv and score_mask_gain (34 weights more than avg
+    without the branch) but has only the outputs coords [B, 8] and score_logit [B, 1], equal to those of the training
+    model; best_model_inference.keras (written as train_fast.export_best writes it) loads back with the same values;
+    build_doccorner_simcc_v3_inference gives the same model.
+    """
+    _, m, source = P.mask_models()
+    m.get_layer("score_mask_gain").kernel.assign([[0.5]])
+    x = np.concatenate([P.fixed_input(), np.random.default_rng(1).normal(0.0, 1.0, (1, 224, 224, 3)).astype(np.float32)])
+    want = m(x, training=False)
+    n_plain = P.recipe_model().count_params()
+    tmp = Path(tempfile.mkdtemp(prefix="avg_mask_inf_"))
+    try:
+        m.save_weights(str(tmp / "best_model.weights.h5"))
+        F.export_best(m, tmp)
+        loaded = tf.keras.models.load_model(tmp / "best_model_inference.keras")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    out = []
+    for name, inference in (("create_inference_model", M.create_inference_model(m)), ("best_model_inference.keras", loaded)):
+        names = [l.name for l in inference.layers]
+        coords, score = inference(x, training=False)
+        shapes = [tuple(o.shape) for o in inference.outputs]
+        assert {"aux_mask_conv", "score_mask_gain"} <= set(names) and shapes == [(None, 8), (None, 1)] \
+            and inference.count_params() == n_plain + 34, \
+            f"{name}: {inference.count_params()} weights (avg {n_plain}), outputs {shapes}, branch layers {[n for n in names if 'mask' in n]}"
+        assert np.array_equal(coords.numpy(), want["coords"].numpy()) and np.array_equal(score.numpy(), want["score_logit"].numpy()), \
+            f"{name}: coords/score differ from the training model by {np.abs(coords.numpy() - want['coords'].numpy()).max()}, " \
+            f"{np.abs(score.numpy() - want['score_logit'].numpy()).max()}"
+        out.append(f"{name}: {inference.count_params():,} weights (+{inference.count_params() - n_plain}), outputs {shapes}, "
+                   f"coords and score equal to training")
+    built = M.build_doccorner_simcc_v3_inference(backbone="mobilenetv2", alpha=0.35, backbone_weights=None, fpn_ch=32, simcc_ch=96,
+                                                 img_size=224, num_bins=224, use_gau=True, gau_hidden_dim=64,
+                                                 fc_expansion_dim=256, score_pool="avg_mask", aux_mask=True)
+    assert built.count_params() == n_plain + 34 and len(built.outputs) == 2 and "score_mask_gain" in [l.name for l in built.layers], \
+        f"build_doccorner_simcc_v3_inference: {built.count_params()} weights, {len(built.outputs)} outputs"
+    return f"{source}, w_m 0.5, scores {want['score_logit'].numpy()[:, 0].round(4).tolist()}; " + "; ".join(out)
+
+
+def test_avg_mask_export():
+    """
+    export_recipe.sh on a run with --score_pool avg_mask (config.json and weights of AVG_MASK_RUN) with w_m 0.5, 0.002 and 0,
+    and on the same run as it is (avg): avg_mask one XNNPACK partition with no node left out whatever w_m (an ADD of a
+    small w_m x max leaves it: XNNPACK wants each input scale of an ADD at least 1/1024 of the output scale); operators
+    more than avg only those of the branch (CONV_2D 1x1, MAX_POOL_2D, and the sum: CONCATENATION and FULLY_CONNECTED,
+    or RESHAPE, ADD, MUL), none fewer; input and outputs with the same shapes and types. Calibration on generated photos
+    (the operators do not depend on it). One export at a time.
+    """
+    run = Path(P.MASK_RUN)
+    if not (run / "config.json").exists():
+        raise Skip(f"no config.json in {run}")
+    cfg = json.loads((run / "config.json").read_text())
+    _, m, source = P.mask_models()
+    tmp = Path(tempfile.mkdtemp(prefix="avg_mask_export_"))
+    gains = {"avg_mask": 0.5, "avg_mask_small": 0.002, "avg_mask_zero": 0.0}
+    try:
+        document_images(tmp / "ds" / "val", "valsrc", [T.centred_square(a) for a in np.linspace(0.05, 0.8, 16)], empty=(14, 15))
+        done = {}
+        for name in ("avg", *gains):
+            folder = tmp / "runs" / name
+            folder.mkdir(parents=True)
+            pool = "avg" if name == "avg" else "avg_mask"
+            (folder / "config.json").write_text(json.dumps(dict(cfg, experiment_name=name, score_pool=pool), indent=2))
+            if pool == "avg":
+                shutil.copy2(run / "final_model.weights.h5", folder / "best_model.weights.h5")
+            else:
+                m.get_layer("score_mask_gain").kernel.assign([[gains[name]]])
+                m.save_weights(str(folder / "best_model.weights.h5"))
+            done.update(export([folder], tmp / "ds"))
+        failed = {r.name: log[-600:] for r, (code, log, _) in done.items() if code != 0}
+        assert not failed, f"export failed: {failed}"
+        files = {r.name: path for r, (_, _, path) in done.items()}
+        lines = {k: delegation(p) for k, p in files.items()}
+        ops = {k: ops_of(p) for k, p in files.items()}
+        io_ = {k: tflite_io(p) for k, p in files.items()}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    more = {k: dict(ops[k] - ops["avg"]) for k in gains}
+    fewer = {k: dict(ops["avg"] - ops[k]) for k in gains}
+    assert all(io_[k] == io_["avg"] for k in gains), f"input/outputs {io_}"
+    allowed = {"CONV_2D", "MAX_POOL_2D", "CONCATENATION", "FULLY_CONNECTED", "RESHAPE", "ADD", "MUL"}
+    assert all(not fewer[k] and more[k].get("CONV_2D") == 1 and more[k].get("MAX_POOL_2D") == 1 and set(more[k]) <= allowed
+               for k in gains), f"operators against avg: more {more}, fewer {fewer}"
+    summary = (f"{source}; avg: {lines['avg']}; " + "; ".join(f"{k} (w_m {g}): {lines[k]}" for k, g in gains.items())
+               + f"; operators more {more['avg_mask']}, none fewer; in/out {io_['avg_mask']} as avg")
+    if lines["avg_mask"] is None:
+        raise Skip(f"delegation NOT checked (no {REF_DELEGATION}): {summary}")
+    bad = {k: lines[k] for k in gains if not (lines[k].startswith("partitions=1 plan=1 nodes=") and lines[k].endswith("left:"))}
+    assert not bad, f"not one partition: {bad}"
+    return summary
+
+
+def test_avg_mask_run():
+    """
+    train_fast.py --aux_mask --fix_corner_order --score_pool avg_mask on a few generated photos at 224 px: it trains, w_m
+    (live and EMA) is in the log of every epoch and in history.json and moves from zero, config.json records the pooling,
+    best_model_inference.keras keeps the branch with the outputs coords and score_logit equal to the best weights, and
+    export_recipe.sh exports the run as one XNNPACK partition with no node left out.
+    """
+    rng = np.random.default_rng(4)
+    quads = [T.rect(*rng.uniform(0.35, 0.65, 2), *rng.uniform(0.15, 0.6, 2), rng.uniform(-20, 20)).reshape(-1) for _ in range(16)]
+    tmp = Path(tempfile.mkdtemp(prefix="avg_mask_run_"))
+    try:
+        document_images(tmp / "ds" / "train", "trainsrc", quads[:12], empty=(10, 11), seed=5)
+        document_images(tmp / "ds" / "val", "valsrc", quads[12:] + [quads[0]] * 4, empty=(6, 7), seed=6)
+        argv = ["--hf_dataset", str(tmp / "ds"), "--output_dir", str(tmp / "runs"), "--val_split", "val", "--epochs", "3",
+                "--backbone", "mobilenetv2", "--alpha", "0.35", "--backbone_weights", "none", "--img_size", "224", "--num_bins", "224",
+                "--tau", "1.0", "--fpn_ch", "32", "--simcc_ch", "96", "--use_gau", "--gau_hidden_dim", "64", "--fc_expansion_dim", "256",
+                "--batch_size", "4", "--accumulation_steps", "1", "--lr", "0.002", "--warmup_epochs", "1", "--num_workers", "1",
+                "--augment", "--ema_decay", "0.9", "--hard_mining", "--hard_mining_score",
+                "--aux_mask", "--fix_corner_order", "--score_pool", "avg_mask"]
+        code, log, err = train(argv + ["--experiment_name", "avg_mask"])
+        assert code == 0, f"exit {code}, {err}"
+        run = tmp / "runs" / "avg_mask"
+        history = json.loads((run / "history.json").read_text())["train"]
+        w_m = [(h.get("w_m"), h.get("w_m_ema")) for h in history]
+        logged = [l for l in log.splitlines() if "w_m=" in l]
+        config = json.loads((run / "config.json").read_text())
+        assert len(w_m) == 3 and all(a is not None and b is not None for a, b in w_m) and w_m[-1][0] != 0.0 and w_m[-1][1] != 0.0 \
+            and len(logged) == 3 and config["score_pool"] == "avg_mask" and config["aux_mask"] is True, \
+            f"w_m by epoch {w_m}, log lines {logged}, config {config.get('score_pool')} {config.get('aux_mask')}"
+        model = F.build_model(F.build_fast_parser().parse_args(argv))
+        model.load_weights(str(run / "best_model.weights.h5"))
+        inference = tf.keras.models.load_model(run / "best_model_inference.keras")
+        x = P.fixed_input()
+        got, want = inference(x, training=False), model(x, training=False)
+        names = [l.name for l in inference.layers]
+        assert np.array_equal(got[0].numpy(), want["coords"].numpy()) and np.array_equal(got[1].numpy(), want["score_logit"].numpy()) \
+            and {"aux_mask_conv", "score_mask_gain"} <= set(names) and len(inference.outputs) == 2, "best_model_inference.keras"
+        done = export([run], tmp / "ds")
+        (code, elog, path), = done.values()
+        assert code == 0, f"export: {elog[-600:]}"
+        line = delegation(path)
+        assert line is None or (line.startswith("partitions=1 plan=1 nodes=") and line.endswith("left:")), f"export: {line}"
+        io_ = tflite_io(path)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return (f"w_m (live, EMA) by epoch {[(round(a, 5), round(b, 5)) for a, b in w_m]}; log: {logged[-1].strip()}; "
+            f"best_model_inference.keras with the branch, outputs equal; export {line or 'delegation not checked'}, in/out {io_}")
+
+
+def test_avg_mask_compiled_and_mixed():
+    """The step of train_fast.py with --score_pool avg_mask compiled by XLA, in float32 and in mixed precision: finite sums
+    and weights, and w_m moves from zero: in float32 at the first optimizer step; in mixed precision at the first step
+    that the loss scaling applies (from the initial scale 32768 the first steps overflow in float16 and are skipped, with
+    avg the same: 3 steps on this batch, gradino6/mask_score/mixed_scale.log), within 5 steps."""
+    rng = np.random.default_rng(7)
+    n, b = 8, 4
+    quads = np.array([T.centred_square(a) for a in (0.03, 0.1, 0.3, 0.6, 0.02, 0.5, 0.9, 0.2)], np.float32)
+    has_doc = np.array([1, 1, 1, 1, 0, 1, 1, 0], np.float32)
+    window = (tf.constant(np.arange(n).reshape(2, b), tf.int64), tf.constant(rng.integers(0, 256, (2, b, 64, 64, 3), dtype=np.uint8)),
+              tf.constant((quads * has_doc[:, None]).reshape(2, b, 8)), tf.constant(has_doc.reshape(2, b)))
+    out = {}
+    for name, mixed in (("float32 --jit", False), ("mixed_float16 --jit", True)):
+        try:
+            tf.keras.backend.clear_session()
+            tf.keras.utils.set_random_seed(0)
+            if mixed:
+                tf.keras.mixed_precision.set_global_policy("mixed_float16")
+            args = F.build_fast_parser().parse_args([
+                "--hf_dataset", "x", "--output_dir", "x", "--backbone", "mobilenetv2", "--alpha", "0.35", "--backbone_weights", "none",
+                "--img_size", "64", "--num_bins", "64", "--fpn_ch", "16", "--simcc_ch", "32", "--batch_size", str(b),
+                "--accumulation_steps", "2", "--augment", "--ema_decay", "0.999", "--hard_mining", "--hard_mining_score",
+                "--aux_mask", "--score_pool", "avg_mask"])
+            args.batches_per_call, args.jit = 0, True
+            model = F.build_model(args)
+            optimizer = tf.keras.optimizers.AdamW(learning_rate=1e-3)
+            if mixed:
+                optimizer = tf.keras.mixed_precision.LossScaleOptimizer(optimizer)
+            trainer = U.Trainer(model, optimizer, 64, 3.0, 1.0, 1.0, 0.5, 0.5, platform="cuda" if mixed else "cpu", augment=True,
+                                accumulation_steps=2)
+            trainer.hard_weight_on_score, trainer.aux_mask = True, True
+            loop = F.FastLoop(model, optimizer, trainer, args, n, mixed)
+            gain = model.get_layer("score_mask_gain").kernel
+            steps = 0
+            while steps < (5 if mixed else 1) and float(gain.numpy()[0, 0]) == 0.0:
+                tf.random.set_seed(1 + steps)
+                loop.train_window(*window, apply=True, full=True)
+                steps += 1
+            sums = loop.sums.numpy()
+            finite = bool(np.isfinite(sums).all() and all(np.isfinite(w.numpy()).all() for w in model.weights))
+            out[name] = (float(gain.numpy()[0, 0]), finite, steps)
+        finally:
+            tf.keras.mixed_precision.set_global_policy("float32")
+    assert all(f and w != 0.0 for w, f, _ in out.values()), f"{out}"
+    return "; ".join(f"{k}: w_m {v[0]:.6f} after {v[2]} optimizer step(s), sums and weights finite {v[1]}" for k, v in out.items())
+
+
 TESTS = {"square": test_square_and_order, "numpy": test_flip_perspective_numpy, "empty": test_empty_scene,
          "small": test_small_and_degenerate, "balance": test_balance, "off": test_off_is_before, "on": test_on_model,
-         "compiled": test_compiled_and_mixed, "export": test_export, "run": test_run}
+         "compiled": test_compiled_and_mixed, "export": test_export, "run": test_run,
+         "mask_inference": test_avg_mask_inference, "mask_export": test_avg_mask_export, "mask_run": test_avg_mask_run,
+         "mask_compiled": test_avg_mask_compiled_and_mixed}
 
 if __name__ == "__main__":
     wanted = sys.argv[1:] or list(TESTS)

@@ -574,6 +574,44 @@ class GlobalMaxPool2DAsMaxPool(layers.Layer):
 
 
 @register_keras_serializable(package="doccorner")
+class StopGradient(layers.Layer):
+    """The input as it is, with no gradient back through it. Nothing in TFLite (the converter drops it)."""
+
+    def call(self, inputs):
+        return tf.stop_gradient(inputs)
+
+
+@register_keras_serializable(package="doccorner")
+class ScoreMaskSum(layers.Layer):
+    """
+    score_pool 'avg_mask' as the export builds it (score_mask_impl 'fc'): [score of C5, max of the mask] -> one dense
+    product with the kernel [1, w_m], w_m its only weight ("kernel", [1, 1]: the path of score_mask_gain). The same value
+    as Add(score, Dense(max)); in int8 the two inputs share the scale of one CONCATENATION and the sum is one
+    FULLY_CONNECTED, where an ADD leaves the XNNPACK partition whenever w_m x max is small next to the score (XNNPACK
+    wants every input scale of an ADD at least 1/1024 of the output scale: a w_m under about 0.003).
+    """
+
+    def build(self, input_shape):
+        self.kernel = self.add_weight(name="kernel", shape=(1, 1), initializer="zeros")
+        super().build(input_shape)
+
+    def call(self, inputs):
+        score, peak = inputs
+        x = tf.concat([score, peak], axis=-1)                                   # [B, 2]
+        kernel = tf.concat([tf.ones((1, 1), x.dtype), tf.cast(self.kernel, x.dtype)], axis=0)
+        return tf.matmul(x, kernel)
+
+
+def score_mask_gain(model):
+    """w_m of score_pool 'avg_mask' (the kernel of score_mask_gain) as a float; None for a model without it."""
+    try:
+        layer = model.get_layer("score_mask_gain")
+    except ValueError:
+        return None
+    return float(np.asarray(layer.kernel.numpy()).reshape(-1)[0])
+
+
+@register_keras_serializable(package="doccorner")
 class NearestUpsample2x(layers.Layer):
     """2x nearest-neighbor upsampling using only RESHAPE+MUL broadcasting (XNNPACK-friendly)."""
 
@@ -969,6 +1007,7 @@ def build_doccorner_simcc_v3(
     score_ch: int = 0,
     score_pool: str = "avg",
     aux_mask: bool = False,
+    score_mask_impl: str = "add",
 ):
     """
     Build DocCornerNetV3 model with correct SimCC (MMPose style).
@@ -998,11 +1037,17 @@ def build_doccorner_simcc_v3(
         gau_hidden_dim: Hidden dimension for GAU self-attention (default 64)
         fc_expansion_dim: FC expansion dimension before classification (0=disabled, 256=RTMPose default)
         score_pool: What the presence output reads of C5. 'avg': its mean. 'avgmax': its mean and its max.
-            'avgmax_fine': those and the max of C4 (stride 16) after a 1x1 convolution to 32 channels. Only with
+            'avgmax_fine': those and the max of C4 (stride 16) after a 1x1 convolution to 32 channels. 'avg_mask':
+            Dense(1) on the mean of C5 (as avg) + w_m x the max of mask_logit read through stop_gradient, w_m the
+            kernel of score_mask_gain (1 weight, no bias, initialized at zero); needs aux_mask. Only with
             score_from 'c5' and score_ch 0 unless 'avg'.
         aux_mask: Training only (train_fast.py --aux_mask): one output more, "mask_logit" [B, img_size/8, img_size/8, 1],
             a 1x1 convolution with bias (aux_mask_conv) on the output of fpn_p3_refine, the logit of the document
-            covering each cell. The inference model (create_inference_model) leaves it out.
+            covering each cell. The inference model (create_inference_model) leaves it out, unless score_pool
+            'avg_mask' reads it: then the branch stays, but the map is not an output.
+        score_mask_impl: How score_pool 'avg_mask' adds w_m x max to the score of C5, the same value either way: 'add'
+            (training: Dense score_mask_gain, then Add) or 'fc' (the int8 export: ScoreMaskSum, one FULLY_CONNECTED on
+            [score, max], which XNNPACK delegates whatever w_m).
 
     Returns:
         Keras Model with outputs dict
@@ -1186,11 +1231,13 @@ def build_doccorner_simcc_v3(
     # half of the weights of the model with MobileNetV2 0.35), are not part of the model at all.
     if score_from not in ("c5", "c4"):
         raise ValueError(f"score_from must be 'c5' or 'c4', got {score_from!r}")
-    if score_pool not in ("avg", "avgmax", "avgmax_fine"):
-        raise ValueError(f"score_pool must be 'avg', 'avgmax' or 'avgmax_fine', got {score_pool!r}")
+    if score_pool not in ("avg", "avgmax", "avgmax_fine", "avg_mask"):
+        raise ValueError(f"score_pool must be 'avg', 'avgmax', 'avgmax_fine' or 'avg_mask', got {score_pool!r}")
     if score_pool != "avg" and (score_from != "c5" or score_ch > 0):
         raise ValueError(f"score_pool {score_pool!r} reads C5 as it is: it needs score_from 'c5' and score_ch 0 "
                          f"(got {score_from!r}, {score_ch})")
+    if score_pool == "avg_mask" and not aux_mask:
+        raise ValueError("score_pool 'avg_mask' reads the max of the document mask: it needs aux_mask=True (--aux_mask)")
     score_source = c5 if score_from == "c5" else c4
     if score_ch > 0:
         # A block of its own before the pooling. Read straight from C4, the output is one neuron on the mean of
@@ -1200,7 +1247,7 @@ def build_doccorner_simcc_v3(
         score_source = layers.BatchNormalization(name="score_bn")(score_source)
         score_source = layers.ReLU(6.0, name="score_relu")(score_source)
     score_features = GlobalAveragePool2DAsAvgPool(impl=score_pool_impl_resolved, name="score_gap")(score_source)
-    if score_pool != "avg":
+    if score_pool in ("avgmax", "avgmax_fine"):
         # A document of 2-10% of the frame covers 1-5 of the 49 cells of C5: the mean all but hides it, the max keeps it.
         pooled = [score_features, GlobalMaxPool2DAsMaxPool(name="score_max")(score_source)]
         if score_pool == "avgmax_fine":
@@ -1216,6 +1263,19 @@ def build_doccorner_simcc_v3(
         bias_initializer=keras.initializers.Constant(score_init_bias),
         name="score_logit"
     )(score_features)
+    if score_pool == "avg_mask":
+        # + w_m x the max of the mask logit (before the sigmoid): the mask is trained densely and balanced on the small
+        # documents. The presence reads it without moving it (stop_gradient; the mask loss alone trains P3 and the
+        # branch); w_m starts at zero, so the presence starts as avg.
+        mask_peak = StopGradient(name="score_mask_stop")(mask_logit)
+        mask_peak = GlobalMaxPool2DAsMaxPool(name="score_mask_max")(mask_peak)                   # [B, 1]
+        if score_mask_impl == "add":
+            mask_term = layers.Dense(1, use_bias=False, kernel_initializer="zeros", name="score_mask_gain")(mask_peak)
+            score_logit = layers.Add(name="score_logit_mask")([score_logit, mask_term])
+        elif score_mask_impl == "fc":
+            score_logit = ScoreMaskSum(name="score_mask_gain")([score_logit, mask_peak])
+        else:
+            raise ValueError(f"score_mask_impl must be 'add' or 'fc', got {score_mask_impl!r}")
 
     # =========================================================================
     # Build Model
@@ -1258,6 +1318,7 @@ def create_model(
     score_ch: int = 0,
     score_pool: str = "avg",
     aux_mask: bool = False,
+    score_mask_impl: str = "add",
 ):
     """
     Factory function to create DocCornerNetV3 training model with SimCC.
@@ -1280,8 +1341,9 @@ def create_model(
         use_gau: Enable Gated Attention Unit for corner relationships (default False)
         gau_hidden_dim: GAU hidden dimension (default 64)
         fc_expansion_dim: FC expansion dimension (0=disabled, 256=RTMPose default)
-        score_pool: Pooling of the presence output ('avg', 'avgmax', 'avgmax_fine'; see build_doccorner_simcc_v3)
+        score_pool: Pooling of the presence output ('avg', 'avgmax', 'avgmax_fine', 'avg_mask'; see build_doccorner_simcc_v3)
         aux_mask: Output of the document mask, for the loss of training alone (see build_doccorner_simcc_v3)
+        score_mask_impl: 'add' (training) or 'fc' (int8 export) for score_pool 'avg_mask' (see build_doccorner_simcc_v3)
 
     Returns:
         DocCornerNetV3 Keras Model (training version)
@@ -1311,6 +1373,7 @@ def create_model(
         score_ch=score_ch,
         score_pool=score_pool,
         aux_mask=aux_mask,
+        score_mask_impl=score_mask_impl,
     )
 
 
@@ -1333,7 +1396,8 @@ def create_inference_model(train_model):
     - score: [B, 1] - document presence logit (apply sigmoid for probability)
 
     The inference model shares weights with the training model. It holds only the layers its two outputs need: the
-    branch of the document mask of training (aux_mask_conv, with aux_mask) is not part of it.
+    branch of the document mask of training (aux_mask_conv, with aux_mask) is not part of it, unless score_pool
+    'avg_mask' reads it (then the branch is there, but mask_logit is not an output).
 
     Args:
         train_model: Training model created by create_model()
