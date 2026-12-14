@@ -196,13 +196,22 @@ def build_fixture(root):
     return work, pool
 
 
-def run_make(work, pool, out, seed=5):
-    r = subprocess.run([sys.executable, SCRIPT, "make", work, os.path.join(work, "no_sam.pth"), out, "--pools", pool, "--seed", str(seed)],
+def run_make(work, pool, out, seed=5, extra=()):
+    r = subprocess.run([sys.executable, SCRIPT, "make", work, os.path.join(work, "no_sam.pth"), out, "--pools", pool, "--seed", str(seed), *extra],
                        capture_output=True, text=True)
     if r.returncode:
         raise RuntimeError(r.stdout + r.stderr)
     with open(os.path.join(out, "labels.json")) as fh, open(os.path.join(out, "refused.json")) as fr:
         return json.load(fh), json.load(fr)
+
+
+def digest(d):
+    """One hash of the images, labels.json and refused.json of an output folder."""
+    h = hashlib.sha256()
+    for f in sorted(os.listdir(os.path.join(d, "images"))) + ["labels.json", "refused.json"]:
+        with open(os.path.join(d, "images", f) if f.endswith(".jpg") else os.path.join(d, f), "rb") as fh:
+            h.update(fh.read())
+    return h.hexdigest()
 
 
 class Fixture(unittest.TestCase):
@@ -314,6 +323,42 @@ class TestPasted(Fixture):
             self.assertEqual(len({l["document_group"] for l in v}), len(v), f"{k}: one physical document twice")
 
 
+class TestVariantsOption(Fixture):
+    """--variants: more images per photo for the formats named; without it, or with the same numbers, nothing changes."""
+
+    def test_more_variants_for_the_format_named(self):
+        labels, _ = run_make(self.work, self.pool, os.path.join(self.root, "out_v10"), extra=["--variants", "card=10"])
+        by = collections.defaultdict(list)
+        for l in labels:
+            by[l["scene"][:-4]].append(l)
+        n = {k: len(v) for k, v in by.items()}
+        self.assertEqual(n.get("card_good"), 5, n)                 # c1-c5: all the colour cards that are not its own document
+        self.assertEqual(n.get("receipt_plain"), 2, n)             # the formats not named keep their numbers
+        self.assertEqual(n.get("receipt_long"), 1, n)
+        self.assertEqual(n.get("a4_plain"), 1, n)
+        for k, v in by.items():
+            self.assertEqual(len({l["document_group"] for l in v}), len(v), f"{k}: one physical document twice")
+            self.assertGreaterEqual(len(v), len(self.by_scene[k]), k)
+        self.assertEqual(set(by), set(self.by_scene))              # the same photos are used or refused
+
+    def test_a_lower_count_too(self):
+        labels, _ = run_make(self.work, self.pool, os.path.join(self.root, "out_v2"), extra=["--variants", "card=2,receipt=1"])
+        n = collections.Counter(l["scene"][:-4] for l in labels)
+        self.assertEqual((n["card_good"], n["receipt_plain"]), (2, 1))
+
+    def test_the_default_counts_give_the_same_bytes(self):
+        out = os.path.join(self.root, "out_v3")
+        run_make(self.work, self.pool, out, extra=["--variants", "card=3"])
+        self.assertEqual(digest(out), digest(self.out))
+
+    def test_bad_values_refused(self):
+        for bad in ("card=0", "card", "card=x", "passport=2", "card=3,,a4=2"):
+            r = subprocess.run([sys.executable, SCRIPT, "make", self.work, "no_sam.pth", os.path.join(self.root, "out_bad"),
+                                "--pools", self.pool, "--variants", bad], capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0, bad)
+            self.assertIn("--variants", r.stderr + r.stdout, bad)
+
+
 class TestLabel(Fixture):
     """The label: the original quadrilateral, corners in the convention, with a margin."""
 
@@ -341,13 +386,6 @@ class TestRepeatable(Fixture):
     def test_same_seed_same_bytes(self):
         out2 = os.path.join(self.root, "out_again")
         run_make(self.work, self.pool, out2)
-
-        def digest(d):
-            h = hashlib.sha256()
-            for f in sorted(os.listdir(os.path.join(d, "images"))) + ["labels.json", "refused.json"]:
-                with open(os.path.join(d, "images", f) if f.endswith(".jpg") else os.path.join(d, f), "rb") as fh:
-                    h.update(fh.read())
-            return h.hexdigest()
         self.assertEqual(digest(self.out), digest(out2))
 
 

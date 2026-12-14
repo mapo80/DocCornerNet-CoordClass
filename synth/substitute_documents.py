@@ -45,9 +45,10 @@ usage:
   python substitute_documents.py pool <sam_hq_vit_b.pth> <pool_dir>[,<pool_dir>...] [--drop names.txt]
       accepted documents per format and physical documents (HQ-SAM masks cached in <pool_dir>/masks).
   python substitute_documents.py make <work_dir> <sam_hq_vit_b.pth> <out_dir> --pools <pool_dir>[,...] [--seed S]
-                                      [--only names.txt] [--drop names.txt]
+                                      [--only names.txt] [--drop names.txt] [--variants card=10[,receipt=3...]]
       writes <out_dir>/images/*.jpg, labels.json, refused.json. Masks of the originals cached in <work_dir>/masks:
-      an interrupted run resumes. Same inputs and seed -> the same files, byte for byte.
+      an interrupted run resumes. --variants: images per photo for the formats named, in place of VARIANTS (the other
+      formats keep theirs; without it, as before). Same inputs and seed -> the same files, byte for byte.
   python substitute_documents.py pack <out_dir> <split_dir> <prefix> <a parquet shard of the dataset>
       <split_dir>/data-NNNNN.parquet (schema of the dataset), provenance.jsonl, names.txt; names <prefix>doc_NNNNNN.jpg.
 """
@@ -247,8 +248,8 @@ def compatible(d, cand, orig_thumb, colour_photo):
     return not same_doc(d["thumb"], orig_thumb)
 
 
-def choose_documents(docs, cand, orig_thumb, colour_photo, group_uses, doc_uses, rng):
-    """The documents for the variants of one photo: up to VARIANTS[format] physical documents, the least used
+def choose_documents(docs, cand, orig_thumb, colour_photo, group_uses, doc_uses, rng, variants=VARIANTS):
+    """The documents for the variants of one photo: up to variants[format] physical documents, the least used
     compatible ones (ties drawn), and in each its least used photo. A group with one photo the same physical
     document as the original is left out whole."""
     by = collections.defaultdict(list)
@@ -263,7 +264,7 @@ def choose_documents(docs, cand, orig_thumb, colour_photo, group_uses, doc_uses,
         if c:
             ok[g] = c
     out = []
-    for _ in range(min(VARIANTS.get(cand["format"]["name"], 1), len(ok))):
+    for _ in range(min(variants.get(cand["format"]["name"], 1), len(ok))):
         least = min(group_uses[g] for g in ok)
         gs = sorted(g for g in ok if group_uses[g] == least)
         g = gs[int(rng.integers(len(gs)))]
@@ -304,7 +305,7 @@ def rectify(img, lab, wr, hr):
     return cv2.warpPerspective(img, H, (wr, hr), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
 
-def substitute(img, mask, cand, docs, group_uses, doc_uses, rng):
+def substitute(img, mask, cand, docs, group_uses, doc_uses, rng, variants=VARIANTS):
     """All the variants of one candidate photo: (list of (image, document, facts), reason refused or None)."""
     h, w = img.shape[:2]
     lab = ms.label_to_cv(cand["label"], w, h)
@@ -329,7 +330,7 @@ def substitute(img, mask, cand, docs, group_uses, doc_uses, rng):
     if not ok:
         return [], "uneven light on the paper of the original", facts
     colour = not ms.is_grey(img)
-    chosen = choose_documents(docs, cand, thumb(orig_flat), colour, group_uses, doc_uses, rng)
+    chosen = choose_documents(docs, cand, thumb(orig_flat), colour, group_uses, doc_uses, rng, variants)
     if not chosen:
         return [], "no compatible document", facts
     inside = np.zeros((h, w), np.uint8)
@@ -413,7 +414,7 @@ def pool_summary(ckpt, pools, drop=frozenset()):
     return docs
 
 
-def make(work, ckpt, out, pools, seed, only=None, drop=None):
+def make(work, ckpt, out, pools, seed, only=None, drop=None, variants=VARIANTS):
     cv2.setNumThreads(4)
     cands = json.load(open(os.path.join(work, "candidates.json")))
     if only:
@@ -427,7 +428,7 @@ def make(work, ckpt, out, pools, seed, only=None, drop=None):
         img = cv2.imread(os.path.join(work, "photos", c["file"]))
         mask = ms.document_mask(work, ckpt, {"file": c["file"], "label": c["label"]}, img)
         rng = np.random.default_rng([seed, zlib.crc32(c["file"].encode())])
-        res, why, facts = substitute(img, mask, c, docs, group_uses, doc_uses, rng)
+        res, why, facts = substitute(img, mask, c, docs, group_uses, doc_uses, rng, variants)
         if why:
             refused.append(dict(file=c["file"], source=c["source"], format=c["format"]["name"], area=c["area"], why=why, **facts))
         for v, (im, d) in enumerate(res):
@@ -485,11 +486,22 @@ def pack(syn_dir, out_dir, prefix, schema_shard):
     print(f"{len(rows)} images -> {out_dir}")
 
 
+def parse_variants(text):
+    """VARIANTS with the formats of 'card=10,receipt=3' set to those counts (a format of VARIANTS, a count of 1 or more)."""
+    out = dict(VARIANTS)
+    for item in text.split(","):
+        fmt, _, n = item.partition("=")
+        if fmt not in VARIANTS or not n.isdigit() or int(n) < 1:
+            sys.exit(f"--variants: '{item}' is not <format>=<count>, format one of {sorted(VARIANTS)}, count 1 or more")
+        out[fmt] = int(n)
+    return out
+
+
 def main(argv):
     if not argv:
         sys.exit(__doc__)
     cmd, args = argv[0], list(argv[1:])
-    opts = {"--pools": None, "--seed": "20261212", "--only": None, "--drop": None}
+    opts = {"--pools": None, "--seed": "20261212", "--only": None, "--drop": None, "--variants": None}
     for k in list(opts):
         if k in args:
             i = args.index(k); opts[k] = args[i + 1]; del args[i:i + 2]
@@ -498,7 +510,8 @@ def main(argv):
     elif cmd == "pool" and len(args) == 2:
         pool_summary(args[0], args[1].split(","), read_names(opts["--drop"]) if opts["--drop"] else frozenset())
     elif cmd == "make" and len(args) == 3 and opts["--pools"]:
-        make(*args, opts["--pools"].split(","), int(opts["--seed"]), opts["--only"], opts["--drop"])
+        make(*args, opts["--pools"].split(","), int(opts["--seed"]), opts["--only"], opts["--drop"],
+             parse_variants(opts["--variants"]) if opts["--variants"] else VARIANTS)
     elif cmd == "pack" and len(args) == 4:
         pack(*args)
     else:
