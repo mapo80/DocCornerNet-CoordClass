@@ -38,7 +38,12 @@ with 1 and names the offending files if any check fails.
     old generator cited (scene_photo_original, document_photo_original), that photo is a real image of the
     dataset's train/val folders with the bytes (SHA-1) and the label (is_negative, the 8 corners exactly) of
     scene_photo / document_photo, and is neither in the halo of the control, nor in excluded.tsv, nor in a group
-    with a member in val.txt, control.txt or test_clean.txt.
+    with a member in val.txt, control.txt or test_clean.txt. An added image whose provenance names an
+    external_source (a new real photo, e.g. a frame of a public video, not derived from train.txt) has no scene and
+    no donor: it has a video and a document_id, and its specimen (document_id: the same physical document in every
+    video of it) is not in the excluded_documents.txt of its folder (document_id, reason: the specimens with a frame
+    in the other lists; the folder must have one); like every name of the list, it has no bytes of an image of the
+    other lists.
 
     python splits/check_v2_1.py <dataset_dir> <extra_dir> [--twice <scratch_dir>] [--variant <list> ...]
 """
@@ -259,7 +264,7 @@ def main():
             problem(f"{k}.txt: documents whose corners are not clockwise from argmin(x + y)", bad)
 
     # ---------------------------------------------------------------- variants of the training list
-    vprov = {}
+    vprov, vfolder = {}, {}
     for folder in variant_folders:
         rows = {n for n, f in folder_of.items() if f == f"extra/{folder}"}
         xprov = {r["filename"]: r for r in map(json.loads, open(args.extra / folder / "provenance.jsonl"))}
@@ -268,6 +273,18 @@ def main():
             problem(f"{folder}: the rows, provenance.jsonl and names.txt of {args.extra} name different images",
                     rows ^ set(xprov) | rows ^ set(written))
         vprov.update(xprov)
+        vfolder.update({n: folder for n in xprov})
+    # new real photos from an external source (e.g. frames of public videos): the folder lists beside its shards the
+    # specimens it must not use (excluded_documents.txt: document_id, reason), those with a frame in the other lists
+    excluded_documents = {}
+    for folder in variant_folders:
+        if any(r.get("external_source") for n, r in vprov.items() if vfolder[n] == folder):
+            path = args.extra / folder / "excluded_documents.txt"
+            if not path.is_file():
+                problem(f"{folder}: external-source images and no excluded_documents.txt beside them")
+                excluded_documents[folder] = set()
+            else:
+                excluded_documents[folder] = {line.split("\t")[0] for line in path.read_text().splitlines()[1:] if line.strip()}
     variant_rows = {n for n, f in folder_of.items() if f[len("extra/"):] in variant_folders}
     train_real = set(lists["train"]) - extra_rows - old_synthetic
     other_sha = {sha[n]: k for k in LISTS if k != "train" for n in lists[k] if n in sha}
@@ -315,6 +332,16 @@ def main():
         if bad:
             problem(f"{v}: documents whose corners are not clockwise from argmin(x + y)", bad)
         new = sorted(added & variant_rows & set(vprov))
+        # new real photos of an external source: no scene, no donor; their video and specimen, the specimen not excluded
+        external = [n for n in new if vprov[n].get("external_source")]
+        no_video = [n for n in external if not vprov[n].get("video") or vprov[n].get("document_id") is None]
+        if no_video:
+            problem(f"{v}: added external-source images without video or document_id", no_video)
+        banned = [f"{n} <- {vprov[n]['video']} (specimen {vprov[n]['document_id']})" for n in external
+                  if str(vprov[n].get("document_id")) in excluded_documents.get(vfolder[n], set())]
+        if banned:
+            problem(f"{v}: added external-source images of a specimen of excluded_documents.txt", banned)
+        new = [n for n in new if not vprov[n].get("external_source")]
         # the scene always; the donor document only where there is a document (an empty scene has none)
         no_scene = [n for n in new if not vprov[n].get("scene_photo")]
         if no_scene:

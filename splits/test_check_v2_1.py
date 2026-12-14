@@ -8,8 +8,10 @@ variant list train_subst_oldsynth.txt and of its folder train_oldsynth (provenan
 rewritten) with one defect of each kind of the variants (each must be named), among them names cited by the old
 generator (*_photo_original) that are not a copy, bytes and label, of their source, or that touch val.txt; then
 twice with a small variant folder of synthetic images with no document (empty_scenes): an empty image needs its
-scene and no donor document, a document needs both.
-Five runs of check_v2_1.py, one at a time: about 1 min, 1.5 GB each.
+scene and no donor document, a document needs both; then twice with a small variant folder of new real photos from
+an external source (external_source): no scene, but a video and a document_id, the specimen (document_id) not in
+the folder's excluded_documents.txt, and no bytes of an image of the other lists.
+Seven runs of check_v2_1.py, one at a time: about 1 min, 1.5 GB each.
 
     python splits/test_check_v2_1.py <dataset_dir> <extra_dir> --scratch <dir> [--splits <lists_dir>]
 """
@@ -134,6 +136,88 @@ def empty_scenes(dataset, extra, splits, tmp, lists, real):
         kinds[1]: f"{v}: added images without a scene_photo in provenance.jsonl",
         kinds[2]: f"{v}: added images with a source outside the real images of train.txt",
         kinds[3]: f"{v}: added documents without a document_photo in provenance.jsonl",
+    }
+    for p in prov[1:]:
+        reason = reasons[p["test"]]
+        named = [line for line in lines if p["filename"] in line]
+        ok = code == 1 and bool(named) and all(reason in line for line in named)
+        failed += not ok
+        print(f"{'GREEN' if ok else 'RED  '}  {p['test']}: rejected, named only as \"{reason.split(': ', 1)[1]}\" "
+              f"({len(named)} lines name it)")
+        if not ok:
+            print("      " + "\n      ".join(named or ["(not named)"]))
+    return failed
+
+
+EXTERNAL_FOLDER = "train_externalcheck"
+
+
+def external_source(dataset, extra, splits, tmp, lists, real):
+    """New real photos from an external source (external_source in the provenance, with video and document_id), not
+    derived from train.txt: they have no scene_photo. A folder EXTERNAL_FOLDER (rows copied from the first shard of
+    EMPTY_SOURCE, renamed) with its excluded_documents.txt (document_id, reason): one external image of an allowed
+    specimen, one of an excluded specimen in a video not seen before (the rule is the specimen, every video of it),
+    one with the bytes of an image of val.txt, one without video and document_id, one without
+    external_source with its document_photo but no scene_photo. Two runs of check_v2_1.py: the first alone (it must
+    pass), the others (each must be named, for its own reason and no other). Returns the number of red tests."""
+    rows = pq.ParquetFile(sorted((extra / EMPTY_SOURCE).glob("*.parquet"))[0]).read_row_group(0).to_pylist()[:5]
+    kinds = ("external_allowed_document", "external_excluded_document", "external_bytes_of_val", "external_without_video",
+             "not_external_without_scene")
+    val_name = real["val"][0]
+    val_bytes = None                       # a real image of val.txt: a row of the dataset's val or train folder
+    for shard in sorted((dataset / "val").glob("*.parquet")) + sorted((dataset / "train").glob("*.parquet")):
+        for b in pq.ParquetFile(shard).iter_batches(batch_size=250, columns=["filename", "image"]):
+            d = b.to_pydict()
+            if val_name in d["filename"]:
+                val_bytes = d["image"][d["filename"].index(val_name)]["bytes"]
+                break
+        if val_bytes is not None:
+            break
+    assert val_bytes is not None, f"{val_name} of val.txt in neither the val nor the train folder of the dataset"
+    folder = tmp / "extra_external"
+    folder.mkdir()
+    for f in EXTRA:
+        (folder / f).symlink_to((extra / f).resolve())
+    (folder / EXTERNAL_FOLDER).mkdir()
+    prov = []
+    for i, (r, kind) in enumerate(zip(rows, kinds)):
+        name = f"trainexternalcheckdoc_{i:06d}.jpg"
+        r["filename"] = r["image"]["path"] = name
+        if kind == "external_bytes_of_val":
+            r["image"]["bytes"] = val_bytes
+        p = {"split": EXTERNAL_FOLDER, "filename": name, "label": "auto_checked", "test": kind}
+        if kind != "not_external_without_scene":
+            p["external_source"] = "midv2019_videos"
+        else:                                  # a derived image with its donor but no scene: refused for the scene only
+            p["document_photo"] = real["train"][0]
+        if kind not in ("external_without_video", "not_external_without_scene"):
+            excluded = kind == "external_excluded_document"
+            p.update({"video": "YY02", "document_id": 2} if excluded else {"video": "XX01", "document_id": 1})
+        prov.append(p)
+    schema = pq.read_schema(sorted((extra / EMPTY_SOURCE).glob("*.parquet"))[0])
+    pq.write_table(pa.Table.from_pylist(rows, schema=schema), folder / EXTERNAL_FOLDER / "data-00000.parquet")
+    (folder / EXTERNAL_FOLDER / "provenance.jsonl").write_text("".join(json.dumps(p) + "\n" for p in prov))
+    (folder / EXTERNAL_FOLDER / "names.txt").write_text("".join(p["filename"] + "\n" for p in prov))
+    (folder / EXTERNAL_FOLDER / "excluded_documents.txt").write_text("document_id\treason\n2\tXX02 of it has frames in val.txt\n")
+    (tmp / "external").mkdir()
+    accepted, rejected = tmp / "external" / "train_external_accepted.txt", tmp / "external" / "train_external_rejected.txt"
+    accepted.write_text("\n".join(lists["train"] + [prov[0]["filename"]]) + "\n")
+    rejected.write_text("\n".join(lists["train"] + [p["filename"] for p in prov[1:]]) + "\n")
+    failed = 0
+    code, out = check(dataset, folder, splits, [accepted])
+    ok = code == 0 and "all checks passed" in out and prov[0]["filename"] not in out
+    failed += not ok
+    print(f"{'GREEN' if ok else 'RED  '}  {kinds[0]}: an external photo of an allowed specimen, with no scene_photo, is accepted")
+    if not ok:
+        print("\n--- output of check_v2_1.py on the accepted external image\n" + out)
+    code, out = check(dataset, folder, splits, [rejected])
+    lines = out.splitlines()
+    v = rejected.name
+    reasons = {
+        kinds[1]: f"{v}: added external-source images of a specimen of excluded_documents.txt",
+        kinds[2]: f"{v}: images with the bytes of an image of another list",
+        kinds[3]: f"{v}: added external-source images without video or document_id",
+        kinds[4]: f"{v}: added images without a scene_photo in provenance.jsonl",
     }
     for p in prov[1:]:
         reason = reasons[p["test"]]
@@ -327,6 +411,7 @@ def main():
             print("\n--- output of check_v2_1.py on the defective variant\n" + out)
 
         failed += empty_scenes(dataset, extra, args.splits, tmp, lists, real)
+        failed += external_source(dataset, extra, args.splits, tmp, lists, real)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"\n{failed} red" if failed else "\nall green")
