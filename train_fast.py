@@ -62,6 +62,13 @@ a corner's loss being the mean of its |dx| and |dy| (train_ultra.Trainer._comput
 test_worst_corner.py). --doc_crops P: with probability P a training sample is replaced, after the augmentation, by a crop
 around its document (or, with no document, a random crop), see doc_crop_window; the labels, the mask target and the teacher's
 view follow (train_recipe.sh: DOC_CROPS; test_doc_crops.py).
+--border_crops P: with probability P a training sample with a document is replaced, after the augmentation, by a square crop whose
+border cuts the document (border_crop_window: a side of the frame at random, a cut 10-45% deep, two adjacent corners moved onto the
+border along their sides; 30% of the time a second cut on the opposite border); a draw that does not give exactly that leaves the
+sample as it was; labels, mask target and the teacher's view follow; with --doc_crops, a cut that is accepted wins over the document
+crop (train_recipe.sh: BORDER_CROPS; test_border_crops.py). --gray P: with probability P the sample is turned to grayscale (Rec. 601
+luma in the three channels), the first step of the photometric augmentation, before the normalization and before brightness,
+contrast and saturation (train_recipe.sh: GRAY).
 
 Extra options: --log_every, --cache_dir, --seed, --train_list, --val_list, --extra_data, --lr_drops (with --lr_schedule
 drops, temporary: the LR reduced after fixed epochs, not from the validation), and two whose best value depends on the GPU
@@ -130,7 +137,7 @@ import tensorflow as tf
 from tensorflow import keras
 from tqdm import tqdm
 
-from dataset import tf_augment_batch, tf_photometric_batch01
+from dataset import canonical_corner_order, tf_augment_batch, tf_photometric_batch01
 from metrics import compute_polygon_iou
 from train_ultra import (
     IMAGENET_MEAN_TF,
@@ -597,6 +604,106 @@ def crop_images(images, x0, y0, side, size):
     return tf.einsum("bpw,bowc->bopc", columns, tf.einsum("boh,bhwc->bowc", rows, images))
 
 
+BORDER_DEPTH = (0.10, 0.45)        # --border_crops: depth of a cut, fraction of the document's extent along the axis of the cut, uniform
+BORDER_DOUBLE = 0.30               # share of the cuts that have a second one, on the opposite border
+BORDER_K = (1.1, 1.6)              # single cut: side of the crop over the larger side of the box of what is left of the document, uniform
+BORDER_PX = 2.0                    # a corner is outside (inside) a border when it is more than this many px of the model's input beyond (within) it
+
+
+def border_cut(corners, x0, y0, side, edge, double, size, canonical=False):
+    """
+    --border_crops: what a window does to a document. corners [B, 4, 2] (image fractions), the window (x0, y0, side) and the border it is cut by:
+    edge [B] int32 (0 left, 1 right, 2 top, 3 bottom), plus its opposite when `double` [B]. Returns accepted [B] and the label in the window [B, 8].
+    Accepted: exactly two adjacent corners more than BORDER_PX (at `size` px, the window's resolution) outside the first border and the other two
+    more than that inside (with a second cut: the other two outside the opposite one and inside this one: no corner left inside), and no corner more
+    than that outside any other edge of the window (a pentagon, a document cut across: not generated). The label: each outside corner replaced by the
+    intersection of its side towards the neighbour that is not outside the same border with that border, exactly on it; the rest clamped to [0, 1]
+    (a corner less than BORDER_PX outside a free edge); with `canonical` back in the label convention (canonical_corner_order).
+    """
+    tol = BORDER_PX / size
+    p = (corners - tf.stack([x0, y0], -1)[:, None, :]) / side[:, None, None]                    # in the window
+    dist = tf.stack([p[..., 0], 1.0 - p[..., 0], p[..., 1], 1.0 - p[..., 1]], -1)             # [B, 4 corners, 4 edges]: how far inside
+    first = tf.one_hot(edge, 4)
+    second = tf.one_hot(tf.bitwise.bitwise_xor(edge, 1), 4) * tf.cast(double, tf.float32)[:, None]
+    d1, d2 = tf.reduce_sum(dist * first[:, None, :], -1), tf.reduce_sum(dist * second[:, None, :], -1)
+    out1, in1, out2, in2 = d1 < -tol, d1 > tol, double[:, None] & (d2 < -tol), d2 > tol
+    beyond = tf.reduce_any((dist < -tol) & ((1.0 - first - second)[:, None, :] > 0.5), axis=[1, 2])
+    two = double[:, None]
+    states = tf.reduce_all(tf.where(out1, tf.where(two, in2, True), in1 & tf.where(two, out2, True)), axis=1)
+    adjacent = tf.reduce_sum(tf.cast(out1 & tf.roll(out1, -1, axis=1), tf.int32), axis=1) == 1
+    accepted = (tf.reduce_sum(tf.cast(out1, tf.int32), axis=1) == 2) & adjacent & states & ~beyond
+
+    owner = tf.where(out1, 1, tf.where(out2, 2, 0))                                            # which border moves the corner
+    previous, following = tf.constant([3, 0, 1, 2]), tf.constant([1, 2, 3, 0])
+    neighbour = tf.where(tf.gather(owner, previous, axis=1) != owner, previous[None, :], following[None, :])
+    inner = tf.gather(p, neighbour, batch_dims=1)                                              # the neighbour that is not outside the same border
+    axis = tf.one_hot(edge // 2, 2)[:, None, :]                                                # the coordinate the border fixes
+    first_value = tf.cast(edge % 2, tf.float32)[:, None]                                       # 0 left / top, 1 right / bottom
+    value = tf.where(out2, 1.0 - first_value, first_value)
+    here, there = tf.reduce_sum(p * axis, -1), tf.reduce_sum(inner * axis, -1)
+    moved = inner + tf.math.divide_no_nan(value - there, here - there)[..., None] * (p - inner)
+    moved = axis * value[..., None] + (1.0 - axis) * moved                                     # exactly on the border
+    cut = tf.clip_by_value(tf.where((owner > 0)[..., None], moved, p), 0.0, 1.0)
+    if canonical:
+        cut = canonical_corner_order(cut)[0]
+    return accepted, tf.reshape(cut, [-1, 8])
+
+
+def border_crop_window(coords, has_doc, uniforms, probability, size, canonical=False):
+    """
+    --border_crops: the square crop of each sample that a border of it cuts the document by, from the labels and eight uniform draws per sample ([B, 8]),
+    all in the graph. Returns x0, y0, side ([B], fractions of the image), take ([B] bool) and the label in the crop [B, 8] (valid where take).
+    The draws: 0 whether (< probability), 1 the border (left, right, top, bottom), 2 the depth of the cut (BORDER_DEPTH of the document's extent
+    along that axis, from that side of its box), 3 whether a second cut on the opposite border (< BORDER_DOUBLE; then the axis is that of the longer
+    side of the document's box, the draw choosing only which of the two borders is the first: across the short axis the square window would
+    cut the document's sides) and 4 its depth, 5 k (BORDER_K),
+    6 the shift of the crop across (up to DOC_CROP_SHIFT of the side), 7 spare. One cut: the border is the crop's edge, the crop goes inward
+    over k times the larger side of the box of what is left of the document (kept in the image, and over the whole of it across: the box
+    held as in doc_crop_window); two cuts: the crop is the square between them. take: drawn, a document, a window in the image and border_cut accepts it
+    (a draw that fails leaves the sample as it was).
+    """
+    corners = tf.reshape(tf.cast(coords, tf.float32), [-1, 4, 2])
+    low, high = tf.reduce_min(corners, axis=1), tf.reduce_max(corners, axis=1)
+    drawn = tf.minimum(tf.cast(uniforms[:, 1] * 4.0, tf.int32), 3)
+    double = uniforms[:, 3] < BORDER_DOUBLE
+    longer = tf.cast((high[:, 1] - low[:, 1]) > (high[:, 0] - low[:, 0]), tf.int32)             # 1: the document is taller than wide
+    edge = tf.where(double, 2 * longer + drawn % 2, drawn)                                      # two cuts: across the long axis, a document longer than the frame
+    axis = tf.one_hot(edge // 2, 2)
+    low_end = tf.equal(edge % 2, 0)                                                            # the border is the crop's left / top edge
+    along = lambda v: tf.reduce_sum(v * axis, -1)
+    across = lambda v: tf.reduce_sum(v * (1.0 - axis), -1)
+    low_a, high_a, low_b, high_b = along(low), along(high), across(low), across(high)
+    extent = high_a - low_a
+    depth = lambda u: BORDER_DEPTH[0] + u * (BORDER_DEPTH[1] - BORDER_DEPTH[0])
+    d1, d2 = depth(uniforms[:, 2]), depth(uniforms[:, 4])
+    cut = tf.where(low_end, low_a + d1 * extent, high_a - d1 * extent)
+    left = tf.where(low_end, high_a - cut, cut - low_a)
+    k = BORDER_K[0] + uniforms[:, 5] * (BORDER_K[1] - BORDER_K[0])
+    side_one = tf.minimum(k * tf.maximum(left, high_b - low_b), tf.where(low_end, 1.0 - cut, cut))
+    start_one = tf.where(low_end, cut, cut - side_one)
+    start_two = low_a + tf.where(low_end, d1, d2) * extent
+    side_two = high_a - tf.where(low_end, d2, d1) * extent - start_two
+    side = tf.where(double, side_two, side_one)
+    start = tf.where(double, start_two, start_one)
+    usable = (side > 1e-4) & (side <= 1.0)
+    side = tf.where(usable, side, 1.0)
+    centre = (low_b + high_b) / 2.0 + (2.0 * uniforms[:, 6] - 1.0) * DOC_CROP_SHIFT * side
+    start_across = tf.minimum(tf.maximum(centre - side / 2.0, tf.maximum(high_b - side, 0.0)), tf.minimum(low_b, 1.0 - side))
+    x0, y0 = tf.where(edge < 2, start, start_across), tf.where(edge < 2, start_across, start)
+    accepted, label = border_cut(corners, x0, y0, side, edge, double, size, canonical)
+    take = (uniforms[:, 0] < probability) & (has_doc > 0.5) & usable & accepted
+    return x0, y0, side, take, label
+
+
+GRAY_WEIGHTS = (0.299, 0.587, 0.114)       # --gray: Rec. 601 luma, Pillow's convert("L")
+
+
+def gray_images(images01, uniforms, probability):
+    """--gray: [B, H, W, 3] images in [0, 1], the samples whose uniform draw ([B]) is below `probability` turned to their luma in all three channels."""
+    luma = tf.tensordot(images01, tf.constant(GRAY_WEIGHTS, tf.float32), axes=[[3], [0]])[..., None]
+    return tf.where((uniforms < probability)[:, None, None, None], tf.tile(luma, [1, 1, 1, 3]), images01)
+
+
 def batch_metrics(coords_pred, coords_gt, has_doc, img_size):
     """
     Mean box IoU and mean corner error (px) over the samples with a document: Trainer._batch_metrics.
@@ -802,7 +909,7 @@ class FastLoop:
     # ---------------------------------------------------------------- steps
     def _prepare(self, images_u8, coords, has_doc):
         """
-        The input of one batch: normalization, augmentation, mixup, --doc_crops. With --augment_size the images are S px and the
+        The input of one batch: --gray, normalization, augmentation, mixup, --doc_crops, --border_crops. With --augment_size the images are S px and the
         augmentation runs on them; the student's input is then their reduction to --img_size (reduce_images), and with
         --distill_from the augmented S-px image itself is returned as a fourth value, the teacher's input. With --doc_crops
         the samples taken are replaced, after the augmentation, by the crop (doc_crop_window) of the image the student's input comes
@@ -810,8 +917,13 @@ class FastLoop:
         """
         args = self.args
         before = args.augment and getattr(args, "fix_photometry", False)      # --fix_photometry
+        grey = None
+        if getattr(args, "gray", 0) > 0:                                      # --gray: the first step, on the image as it was read
+            grey = gray_images(tf.cast(images_u8, tf.float32) / 255.0, tf.random.uniform([tf.shape(images_u8)[0]]), args.gray)
         if before:
-            images = normalize01(tf_photometric_batch01(tf.cast(images_u8, tf.float32) / 255.0))
+            images = normalize01(tf_photometric_batch01(tf.cast(images_u8, tf.float32) / 255.0 if grey is None else grey))
+        elif grey is not None:
+            images = normalize01(grey)
         else:
             images = normalize(images_u8)
         if args.augment:
@@ -826,11 +938,21 @@ class FastLoop:
             images, coords, has_doc = self.trainer.apply_mixup(images, coords, has_doc)
         full = images
         crop = None
-        if getattr(args, "doc_crops", 0) > 0:                                  # --doc_crops
-            x0, y0, side, take = doc_crop_window(coords, has_doc, tf.random.uniform([tf.shape(coords)[0], 4]), args.doc_crops)
-            crop = (x0, y0, side)
-            coords = crop_coords(coords, has_doc, x0, y0, side, take)
-            take = take[:, None, None, None]
+        doc_crops, border_crops = getattr(args, "doc_crops", 0), getattr(args, "border_crops", 0)
+        if doc_crops > 0 or border_crops > 0:
+            n = tf.shape(coords)[0]
+            take, x0, y0, side, moved = tf.zeros([n], tf.bool), tf.zeros([n]), tf.zeros([n]), tf.ones([n]), coords
+            if doc_crops > 0:                                                  # --doc_crops
+                x0, y0, side, take = doc_crop_window(coords, has_doc, tf.random.uniform([n, 4]), doc_crops)
+                moved = crop_coords(coords, has_doc, x0, y0, side, take)
+            if border_crops > 0:                                               # --border_crops: an accepted cut wins over the document crop
+                bx0, by0, bside, btake, cut = border_crop_window(
+                    coords, has_doc, tf.random.uniform([n, 8]), border_crops, args.img_size,
+                    canonical=getattr(args, "fix_corner_order", False) or getattr(args, "fix_geometry", False))
+                x0, y0, side = tf.where(btake, bx0, x0), tf.where(btake, by0, y0), tf.where(btake, bside, side)
+                moved = tf.where(btake[:, None], cut, moved)
+                take = take | btake
+            crop, coords, take = (x0, y0, side), moved, take[:, None, None, None]
         if getattr(args, "augment_size", 0):
             images = reduce_images(images, args.img_size)
         if crop is not None:                                                   # the student's crop straight from the image it would reduce
@@ -1226,6 +1348,19 @@ def build_fast_parser():
                              "document (a document that fills the frame is left as it is). A scene without a document: a random "
                              "square crop, side 0.35 to 0.75 of the image. Resized to the input (--augment_size: from the S-px "
                              "image; the teacher sees the same crop at S px); the labels follow")
+    parser.add_argument("--border_crops", type=float, default=0.0,
+                        help="P (0 to 1; 0 = off): with probability P a training sample with a document is replaced, after the augmentation, by a "
+                             "square crop in which a border of the crop cuts the document: a side of the frame at random, the cut 10 to 45%% of the "
+                             "document's extent along that axis deep, accepted only if exactly two adjacent corners fall outside by more than 2 px and "
+                             "the other two inside; each outside corner goes to the intersection of its side towards its inside neighbour with the "
+                             "border; 30%% of the cuts have a second one on the opposite border (then the four corners are moved). A draw that does "
+                             "not give that (a pentagon, another border cutting the document, no room in the image) leaves the sample as it was. "
+                             "Crop and resize as --doc_crops (an accepted cut wins over it); the labels, the mask target and the teacher's view "
+                             "follow; the corners back in the order convention with --fix_corner_order or --fix_geometry. Scenes without a document "
+                             "are not touched")
+    parser.add_argument("--gray", type=float, default=0.0,
+                        help="P (0 to 1; 0 = off): with probability P a training sample is turned to grayscale (Rec. 601 luma 0.299 R + 0.587 G + "
+                             "0.114 B in the three channels), before the ImageNet normalization and before brightness, contrast and saturation")
     schedule = parser._option_string_actions["--lr_schedule"]       # an option of train_ultra.py: one more value here
     schedule.choices = [*schedule.choices, "drops"]
     schedule.help += "; 'drops': reduced at the epochs of --lr_drops"
@@ -1304,6 +1439,12 @@ def main():
         parser.error(f"--doc_crops {args.doc_crops}: a probability between 0 (off) and 1")
     if args.doc_crops > 0 and args.mixup_alpha > 0:
         parser.error("--doc_crops with --mixup_alpha: a mixed image has two documents, none to crop around")
+    if not 0.0 <= args.border_crops <= 1.0:
+        parser.error(f"--border_crops {args.border_crops}: a probability between 0 (off) and 1")
+    if args.border_crops > 0 and args.mixup_alpha > 0:
+        parser.error("--border_crops with --mixup_alpha: a mixed image has two documents, none to cut")
+    if not 0.0 <= args.gray <= 1.0:
+        parser.error(f"--gray {args.gray}: a probability between 0 (off) and 1")
     if args.fix_edge_target and args.label_smoothing > 0:
         parser.error("--fix_edge_target makes the expected bin equal to the label; the uniform part of --label_smoothing would move it again")
     if (args.lr_schedule == "drops") != (args.lr_drops is not None):
@@ -1448,6 +1589,10 @@ def main():
         print(f"--worst_corner {args.worst_corner}: coordinate loss = {1 - args.worst_corner:.3g} x mean of the four corners + {args.worst_corner:.3g} x the worst", flush=True)
     if args.doc_crops > 0:
         print(f"--doc_crops {args.doc_crops}: a training sample is replaced by a crop around its document with this probability", flush=True)
+    if args.border_crops > 0:
+        print(f"--border_crops {args.border_crops}: a training sample with a document is replaced by a crop whose border cuts it with this probability", flush=True)
+    if args.gray > 0:
+        print(f"--gray {args.gray}: a training sample is turned to grayscale with this probability", flush=True)
     if args.augment_size:
         print(f"--augment_size {args.augment_size}: images cached and augmented at {args.augment_size} px, the student's input reduced "
               f"to {args.img_size} px (validation images too)", flush=True)

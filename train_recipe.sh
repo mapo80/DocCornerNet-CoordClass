@@ -46,6 +46,16 @@
 #   square crop of 0.35 to 0.75 of the image; labels and mask follow. With AUGMENT_SIZE the crop is taken from the S-px image
 #   and resized to the input; with DISTILL_FROM the teacher sees the same crop at S px. Not with --mixup_alpha. 0 or unset: the
 #   recipe as it was. Proposed: 0.2.
+#   BORDER_CROPS=P (--border_crops, from 0 to 1): with probability P a training sample with a document is replaced, after the
+#   augmentation, by a square crop in which a border of the crop cuts the document: a side of the frame at random, the cut 10 to 45%
+#   of the document's extent along that axis deep; accepted only if exactly two adjacent corners fall outside by more than 2 px (of the
+#   input) and the other two inside, each outside corner then goes to the intersection of its side towards its inside neighbour with
+#   the border (the label of a document that the frame cuts), 30% of the cuts with a second cut on the opposite border; a draw that
+#   does not give that leaves the sample as it was; labels and mask follow; crop and resize as DOC_CROPS, which it wins over when both
+#   are on and the cut is accepted; with AUGMENT_SIZE from the S-px image, with DISTILL_FROM the teacher sees the same crop. Not with
+#   --mixup_alpha. 0 or unset: the recipe as it was. Proposed: 0.25.
+#   GRAY=P (--gray, from 0 to 1): with probability P a training sample is turned to grayscale (Rec. 601 luma in the three channels),
+#   before the normalization and before brightness, contrast and saturation. 0 or unset: the recipe as it was. Proposed: 0.15.
 #   SEED (default 0), CACHE_DIR (default <output_dir>/cache).
 #   The remaining arguments go to train_fast.py and win over the recipe.
 #
@@ -174,6 +184,8 @@ probability() {      # $1 variable of a number from 0 to 1, $2 its option: added
 EXP_ARGS=()
 probability WORST_CORNER --worst_corner
 probability DOC_CROPS --doc_crops
+probability BORDER_CROPS --border_crops
+probability GRAY --gray
 LR_ARGS=(--lr_schedule plateau)
 [ -z "${LR_DROPS:-}" ] || LR_ARGS=(--lr_schedule drops --lr_drops "$LR_DROPS")
 
