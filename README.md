@@ -23,6 +23,62 @@ DocCornerNet detects the four corners of documents in images using a novel appro
 
 ---
 
+## On-device timing (2026-12-14)
+
+Time of the corner detection on one phone, for the production model and for the light model (`MODEL=slim`,
+203,017 weights, about 386 KB in int8) at four input sizes. Every file is fully int8, in one XNNPACK partition
+with every node delegated; input and outputs are of the same kind as the production file (an int8 image; SimCC
+logits `[1, bins, 8]` and one presence logit), only the size changes.
+
+- **Phone**: HONOR ELP-NX9, Android 17, Chrome 158, 8 cores; charging over USB (it had to be: the page was driven
+  through `adb`), battery 42% to 63%, 34 to 36 °C. Absolute values may be a little pessimistic for that reason.
+- **Tool**: the device benchmark page of the scanner (`document-scanner/examples/device-benchmark.html`, WASM build
+  of the application, TFLite with XNNPACK), with the list of models replaced (`device_timing/2026-12-14/benchmark_page.diff`).
+- **What is measured**: "Corners 338", the whole corner detection on a 338x600 frame, the size the scanner sends to
+  its worker during the preview: preparation, model, decoding. Two runs of 3 rounds of 30 frames each (5 warm-up
+  frames), a few minutes apart.
+- **The light models at 256, 288 and 320** have the trained weights of the 224 model exported at the other size: the
+  timing is real, the accuracy of those three files is not what a model trained at that size would give.
+
+Milliseconds per detection: median of the six rounds, with the fastest and the slowest round in brackets.
+
+| model | input | file | 1 thread (`simd`) | 2 threads | 3 threads (default) | 4 threads |
+|---|---|---|---|---|---|---|
+| production (`gau_ohem_224_v2_int8`, 547,003 weights) | 224 | 927 KB | 28.6 (19.1–28.8) | 15.4 (11.8–24.8) | 17.4 (10.6–34.8) | 17.4 (7.3–27.3) |
+| light | 224 | 386 KB | 24.1 (15.7–24.2) | 13.0 (9.9–40.3) | 8.2 (7.2–17.6) | 8.5 (7.4–22.4) |
+| light | 256 | 383 KB | 30.6 (20.1–30.8) | 16.4 (12.4–53.0) | 11.6 (9.1–22.2) | 9.0 (8.4–26.4) |
+| light | 288 | 391 KB | 31.5 (22.9–38.1) | 20.3 (15.1–44.5) | 12.6 (11.3–22.2) | 11.4 (9.6–30.4) |
+| light | 320 | 388 KB | 46.3 (30.4–46.5) | 21.5 (18.5–53.4) | 20.8 (13.8–26.9) | 14.9 (11.6–34.5) |
+
+How to read it:
+
+- A preview at 60 frames per second leaves 16.7 ms per frame, one at 30 leaves 33 ms; the scanner's own rule gives
+  the detection about half of the frame time.
+- With 3 threads, in the rounds the phone runs undisturbed, the light model takes about 7 ms at 224, 9 to 11 ms at
+  256, 11 ms at 288 and 14 to 17 ms at 320; the production model takes about 11 ms. At 224 the light model is about a
+  third faster than the production one; at 256 it costs the same.
+- Rounds two to three times slower than the others happen with every model and every thread count, the production
+  model included (thread scheduling and heat): a single median hides them, which is why the range is given. The
+  2-thread and 1-thread figures repeat best between the two runs.
+- 288 px stays under 16.7 ms in most rounds; 320 px is at that limit with 3 threads and under it only with 4.
+- Above 256 bins the application's corner tracker is not used (`kMaxBins = 256` in its code) and the decoding takes a
+  slower path: a model at 288 or 320 px needs that limit raised to work as the 224 one does in the live preview.
+- One phone, of the high band. Mid and low band phones were not measured.
+
+Raw results: `device_timing/2026-12-14/standard_1.json`, `standard_2.json` (and `quick.json`, a first short run);
+`results[].cornerSmallMs` is the column above. Names in those files: `produzione_224` is the production model,
+`leggero_<size>` the light one.
+
+| name in the JSON | sha256 (first 16) | bytes |
+|---|---|---|
+| `produzione_224` | `eae6f2fcf04be663` | 926,736 |
+| `leggero_224` | `f0dc42d110db53d8` | 385,888 |
+| `leggero_256` | `a692803c35d984b9` | 383,496 |
+| `leggero_288` | `5d0d548f402cb31f` | 390,560 |
+| `leggero_320` | `38ba4bbd4e2e20ba` | 388,192 |
+
+---
+
 ## Model Architecture
 
 ### High-Level Overview

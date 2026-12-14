@@ -1,0 +1,38 @@
+6c6
+<   <title>Document Scanner - device benchmark</title>
+---
+>   <title>Document Scanner - device benchmark (kit gradino 8: light models)</title>
+42c42
+<   <h1>Document Scanner - device benchmark</h1>
+---
+>   <h1>Document Scanner - device benchmark <span class="muted">(kit gradino 8: light models)</span></h1>
+71c71
+<         <th>Variant</th><th title="corner model: gau_ohem_&lt;size&gt;_int8">Model</th><th>Threads</th>
+---
+>         <th>Variant</th><th title="corner model of the kit: produzione_224 or leggero_&lt;input size&gt;">Model</th><th>Threads</th>
+97c97
+<   const BASE = new URL(params.get('assets') || '/', location.href).href.replace(/\/?$/, '/');
+---
+>   const BASE = new URL(params.get('assets') || '../', location.href).href.replace(/\/?$/, '/');
+98a99,100
+>   // KIT gradino 8: the production model and four light models (slim, MobileNetV2 0.35, 203,017 weights);
+>   // files in models/ of this kit (see LEGGIMI.md). The name is what the table and the JSON show.
+100,103c102,106
+<     ['gau_ohem_224_v2_int8', 'gau_ohem_224_v2_int8_simcc.tflite'],      // current default
+<     ['gau_ohem_224_int8', 'gau_ohem_224_transfer_int8_simcc.tflite'],   // the default before it: same network, same cost
+<     ['gau_ohem_256_int8', 'gau_ohem_256_transfer_int8_simcc.tflite'],
+<     ['gau_ohem_320_int8', 'gau_ohem_320_int8_simcc.tflite'],
+---
+>     ['produzione_224', 'produzione_224.tflite'],   // production model gau_ohem_224_v2_int8_simcc.tflite
+>     ['leggero_224', 'leggero_224.tflite'],
+>     ['leggero_256', 'leggero_256.tflite'],
+>     ['leggero_288', 'leggero_288.tflite'],
+>     ['leggero_320', 'leggero_320.tflite'],
+234c237
+<   const label = (model) => model.replace('gau_ohem_', '').replace('_int8', '');   // 224, 256, 320
+---
+>   const label = (model) => model;   // produzione_224, leggero_224, ...
+253c256
+<       device, config: { length: $('length').value, ...length, frames: FRAMES, frameSize: '720x1280', liveFrameSize: `${SMALL.width}x${SMALL.height}`, filters: FILTERS, orientationModel: ORIENTATION_MODEL, assets: BASE },
+---
+>       device, config: { length: $('length').value, ...length, frames: FRAMES, frameSize: '720x1280', liveFrameSize: `${SMALL.width}x${SMALL.height}`, filters: FILTERS, orientationModel: ORIENTATION_MODEL, assets: BASE, cornerModels: Object.fromEntries(CORNER_MODELS), kit: 'gradino8-tempi-telefono' },
