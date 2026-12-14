@@ -16,7 +16,11 @@
 #   --score_offset X, the presence threshold built into the model: X is added to the bias of the layer of
 #   score_logit (score_pool avg), so logit 0 (confidence 0.5, the application's) is the logit -X of the model without
 #   it; for a threshold t (logit) found on val, SCORE_OFFSET=-t makes the file a direct replacement of the production
-#   one. With 0 or unset, the file is the same byte for byte.
+#   one. With 0 or unset, the file is the same byte for byte. SIMCC_TAU=T (default: unset, off): export_tflite_int8.py
+#   --simcc_tau T, the temperature of the corner decode built into the model: the kernel and the bias of the two
+#   layers that make the SimCC logits are multiplied by 1/T, so the application's soft-argmax at temperature 1 is the
+#   soft-argmax at temperature T of the model without it (presence, nodes, input and outputs as they were; the output
+#   scale of the logits is 1/T times the old one). With 1 or unset, the file is the same byte for byte.
 #
 # The model: int8 input and outputs, SimCC logits packed as [1, num_bins, 8] (x0..x3 then y0..y3) and the
 # presence logit [1, 1], batch fixed at 1 (every node in one XNNPACK partition), average pooling as depthwise
@@ -30,7 +34,7 @@
 # file of that run, v2_recipe_224_r2_int8_simcc.tflite (c5222083...), is the same export without --static_batch
 # and with --global_pool_impl dwconv_full: batch dynamic, 135 operators, not what the application loads.
 set -euo pipefail
-[ $# -ge 1 ] || { sed -n '2,32p' "$0"; exit 1; }
+[ $# -ge 1 ] || { sed -n '2,36p' "$0"; exit 1; }
 RUN=$1
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY=${PYTHON:-python}
@@ -49,5 +53,6 @@ OUT="$RUN/${NAME}_int8_simcc_app.tflite"
     --axis_mean_impl dwconv_full --global_pool_impl dwconv_strided --score_pool_impl auto \
     ${BIAS_CORRECTION:+--bias_correction "$BIAS_CORRECTION"} \
     ${SCORE_OFFSET:+--score_offset "$SCORE_OFFSET"} \
+    ${SIMCC_TAU:+--simcc_tau "$SIMCC_TAU"} \
     --output "$OUT"
 echo "$OUT"

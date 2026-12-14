@@ -259,6 +259,19 @@ def parse_args():
             "do not change. Only for score_pool 'avg' (the logit is the one Dense layer)."
         ),
     )
+    p.add_argument(
+        "--simcc_tau",
+        type=float,
+        default=1.0,
+        help=(
+            "Temperature of the corner decode built into the model (1: nothing, the file is the one without the option, "
+            "byte for byte). The application decodes each corner as a soft-argmax over the bins of the SimCC logits with "
+            "temperature 1; the weights and the bias of the final 1x1 convolutions that make the logits (simcc_x_out, "
+            "simcc_y_out) are multiplied by 1/T before the conversion, so that soft-argmax is the one at temperature T of "
+            "the model without the option. Presence, nodes, input and outputs do not change. Only for --output_format "
+            "simcc_logits."
+        ),
+    )
     p.add_argument("--bias_correction_images", type=int, default=200,
                    help="Calibration images (the first ones) on which --bias_correction measures the errors")
     return p.parse_args()
@@ -541,6 +554,44 @@ def apply_score_offset(model: keras.Model, offset: float, score_pool: str = "avg
     layer.bias.assign(layer.bias.numpy() + np.float32(offset))
 
 
+def apply_simcc_tau(model: keras.Model, tau: float) -> None:
+    """
+    --simcc_tau: multiply the kernel and the bias of `simcc_x_out` and `simcc_y_out` by 1/tau, so the SimCC logits are
+    the old ones times 1/tau and nothing else moves: the soft-argmax of the new logits at temperature 1 is that of the
+    old ones at temperature tau. What is checked, so that the multiplication is the whole of the logits: tau finite and
+    above 0; each of the two layers is a Conv1D (or Conv1DAsConv2D) with kernel 1, stride 1, 4 filters, a bias and no
+    activation; and the model output `simcc_x` (`simcc_y`) is that layer, or a Permute of it, with nothing in between.
+    """
+    tau = float(tau)
+    if not (np.isfinite(tau) and tau > 0.0):
+        raise ValueError(f"--simcc_tau must be finite and above 0, got {tau}")
+    outputs = model.output
+    if not isinstance(outputs, dict):
+        raise ValueError("--simcc_tau: the model has no dict of outputs (simcc_x, simcc_y)")
+    layers_out = []
+    for axis in ("x", "y"):
+        name = f"simcc_{axis}_out"
+        layer = model.get_layer(name)
+        kernel = layer.kernel_size[0] if isinstance(layer.kernel_size, (tuple, list)) else layer.kernel_size
+        stride = layer.strides[0] if isinstance(layer.strides, (tuple, list)) else layer.strides
+        activation = getattr(layer, "activation", None)
+        if (type(layer).__name__ not in ("Conv1D", "Conv1DAsConv2D") or kernel != 1 or stride != 1
+                or layer.filters != 4 or not getattr(layer, "use_bias", True) or getattr(layer, "bias", None) is None
+                or (activation is not None and getattr(activation, "__name__", "") != "linear")):
+            raise ValueError(f"--simcc_tau: {name} is not a plain linear 1x1 convolution with 4 channels and a bias")
+        op = outputs[f"simcc_{axis}"]._keras_history.operation
+        if type(op).__name__ == "Permute":
+            (src,) = op._inbound_nodes[0].input_tensors
+            op = src._keras_history.operation
+        if op is not layer:
+            raise ValueError(f"--simcc_tau: the output simcc_{axis} is not {name} (or a Permute of it)")
+        layers_out.append(layer)
+    scale = np.float32(1.0 / tau)
+    for layer in layers_out:
+        layer.kernel.assign(layer.kernel.numpy() * scale)
+        layer.bias.assign(layer.bias.numpy() * scale)
+
+
 def bias_correction_units(model: keras.Model):
     """
     The nodes --bias_correction corrects: every conv(+BN)(+ReLU6) of the MobileNetV2 backbone (Conv1, expanded_conv,
@@ -671,6 +722,10 @@ def main():
     args = parse_args()
     if not np.isfinite(args.score_offset):
         raise SystemExit("--score_offset must be finite")
+    if not (np.isfinite(args.simcc_tau) and args.simcc_tau > 0.0):
+        raise SystemExit("--simcc_tau must be finite and above 0")
+    if args.simcc_tau != 1.0 and str(args.output_format).lower().strip() != "simcc_logits":
+        raise SystemExit("--simcc_tau is for --output_format simcc_logits (the application decodes those logits)")
     if args.bias_correction > 0 and (args.quantization != "int8" or args.allow_float_fallback):
         raise SystemExit("--bias_correction is for the full int8 export (--quantization int8, no float fallback)")
 
@@ -717,6 +772,7 @@ def main():
     print(f"  simcc_packed_layout={args.simcc_packed_layout}")
     print(f"  bias_correction={args.bias_correction}")
     print(f"  score_offset={args.score_offset}")
+    print(f"  simcc_tau={args.simcc_tau}")
 
     # MobileNetV3 INT8: TFLite lowers hard-swish to HARD_SWISH, which XNNPACK does not
     # delegate in quantized graphs. Use a numerically-equivalent implementation that
@@ -796,6 +852,9 @@ def main():
     if args.score_offset != 0.0:
         apply_score_offset(export_model, args.score_offset, score_pool)
         print(f"  score_offset: {args.score_offset!r} added to the bias of score_logit")
+    if args.simcc_tau != 1.0:
+        apply_simcc_tau(export_model, args.simcc_tau)
+        print(f"  simcc_tau: kernel and bias of simcc_x_out and simcc_y_out times 1/{args.simcc_tau!r}")
 
     if args.static_batch:
         print(f"  static_batch=True (full XNNPACK delegation for INT8)")
