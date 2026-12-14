@@ -79,6 +79,58 @@ Raw results: `device_timing/2026-12-14/standard_1.json`, `standard_2.json` (and 
 
 ---
 
+## Int8 conversion: where accuracy is lost and what recovers it (2026-12-14)
+
+The application runs the model fully quantized (int8 weights and activations, post-training quantization, one XNNPACK
+partition). Measured on `test_clean` with the application's own code, same weights before and after the conversion
+(E: end-to-end IoU at the presence threshold found on validation; Q: the same at equal numbers of false documents;
+G: geometry without threshold). Full report, in Italian, with every table: `docs/int8_loss_2026-12-14.it.md`.
+
+| model | E float / int8 | Q float / int8 | G float / int8 |
+|---|---|---|---|
+| `production`, MobileNetV2 0.35, 547,003 weights | 0.8673 / 0.8603 | 0.8662 / 0.8610 | 0.8811 / 0.8746 |
+| `slim`, 203,017 weights (the model of the application) | 0.8572 / 0.8580 | 0.8595 / 0.8544 | 0.8784 / 0.8760 |
+| `slim` distilled from a larger teacher | 0.8633 / 0.8499 | 0.8617 / 0.8462 | 0.8760 / 0.8663 |
+| `slim` alpha 0.5 (293,833 weights) | 0.8654 / 0.8365 | 0.8718 / 0.8485 | 0.8844 / 0.8690 |
+| `slim` alpha 0.5, FPN 48, SimCC 128 (367,641 weights) | 0.8655 / 0.8500 | 0.8731 / 0.8619 | 0.8876 / 0.8776 |
+
+What was found:
+
+- **Where it is born.** The corner error of the int8 model is already whole after the first depthwise node of the
+  backbone (`expanded_conv_depthwise`, 16 channels): 0.20 to 0.37 bins of mean absolute error after that tensor
+  alone, against 0.19 to 0.40 at the end of the network. The next node, the linear projection to 8 channels,
+  amplifies the error of the depthwise 7 to 17 times, depending on the model.
+- **What it is not.** Not the 8-bit input (E, Q and G move by at most 0.0010) and not the quantization of the SimCC
+  output (simulated on the float predictions it leaves G unchanged).
+- **Weights or activations.** In the distilled model it is the int8 weights of the first block (81% of the loss of
+  G with only those weights at 8 bits); in the `slim` model of the application the weights cost nothing and the rest
+  is the rounding of activations; the `production` model is a mix.
+- **Which sizes.** Documents under 20% of the frame carry nearly all of it (G -0.014 to -0.020 by band on the
+  `production` model); above 40% of the frame the int8 model loses nothing.
+- **Sensitivity differs a lot between models.** A model trained to imitate a sharper teacher moves its corners
+  1.35 bins (rms) for 0.01 of error on that first tensor, against 0.80 for the `slim` model and 0.38 for the
+  `production` one: this is why a distillation that gained 0.006 in float lost 0.008 after the conversion.
+
+What recovers it without training (`export_recipe.sh`):
+
+| remedy | `production` | `slim` (application) | distilled / wider `slim` |
+|---|---|---|---|
+| `BIAS_CORRECTION=1` | E 56%, Q 16%, G 66% of the loss | not significant | E 65%, Q 72%, G 72% |
+| **`BIAS_CORRECTION=2`** | **E 79%, Q 56%, G 73%**; invalid quadrilaterals 38 -> 21 | Q 28%, G 46%, intervals include zero | **E 70%, Q 73%, G 77%**; alpha 0.5: E 0.8365 -> 0.8571, wide one 0.8500 -> 0.8622 |
+| calibration on 2,000 images, or on the application's frames | at most +0.0020 | at most +0.0013 | at most +0.0020 |
+| percentile clipping of the linear tensors | Q, G +0.0035, not additive to the bias correction | slightly worse | 0 |
+
+- Use `BIAS_CORRECTION=2` for every model but the `slim` one of the application, where it trades a few false
+  documents for a few missed ones with no net gain (with it: E 0.8627, Q 0.8616; without: 0.8638, 0.8603, both with
+  `SIMCC_TAU=0.5`), and find the presence threshold again on the corrected file: it moves (by more than one logit
+  on the `production` model).
+- `SIMCC_TAU=0.5` (sharper decoding) is a pure rescaling of the output: the int8 logits are identical, so it adds to
+  whatever the conversion gives.
+- Not measured: quantization-aware training. If a model is trained with a teacher again, the first block (3x3
+  depthwise on 16 channels, then the projection to 8 linear channels) is the place to make robust to rounding.
+
+---
+
 ## Model Architecture
 
 ### High-Level Overview
