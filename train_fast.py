@@ -57,6 +57,12 @@ train_ultra.Trainer._compute_loss (--distill_simcc, --distill_score, --distill_s
 DISTILL_FROM, DISTILL_SIMCC, DISTILL_SCORE; test_distill.py). The teacher is built after the student (same seed, same
 initial weights), is not in the student's weights, EMA, checkpoints or exports; config.json records it under run.teacher.
 
+--worst_corner W: the coordinate loss of a document is (1 - W) * the mean over its four corners + W * the largest of the four,
+a corner's loss being the mean of its |dx| and |dy| (train_ultra.Trainer._compute_loss; train_recipe.sh: WORST_CORNER;
+test_worst_corner.py). --doc_crops P: with probability P a training sample is replaced, after the augmentation, by a crop
+around its document (or, with no document, a random crop), see doc_crop_window; the labels, the mask target and the teacher's
+view follow (train_recipe.sh: DOC_CROPS; test_doc_crops.py).
+
 Extra options: --log_every, --cache_dir, --seed, --train_list, --val_list, --extra_data, --lr_drops (with --lr_schedule
 drops, temporary: the LR reduced after fixed epochs, not from the validation), and two whose best value depends on the GPU
 (bench_speed.sh measures them; the result is the same, test_train_speed.py):
@@ -528,6 +534,69 @@ def reduce_images(images, size):
     return tf.einsum("pw,bowc->bopc", columns, tf.einsum("oh,bhwc->bowc", rows, images))
 
 
+DOC_CROP_K = (1.4, 2.0)            # --doc_crops: side of the crop over the larger side of the document's box, uniform
+DOC_CROP_SHIFT = 0.10              # the centre of the crop off the centre of the box, up to this fraction of the side, in x and in y
+EMPTY_CROP_SIDE = (0.35, 0.75)     # --doc_crops, scene without a document: side of the crop, fraction of the image, uniform
+
+
+def doc_crop_window(coords, has_doc, uniforms, probability):
+    """
+    --doc_crops: the square crop of each sample, from the labels and four uniform draws per sample ([B, 4] in [0, 1)), all in
+    the graph. Returns x0, y0, side ([B], fractions of the image) and take ([B] bool: the sample is replaced by its crop).
+    A document: side = k * the larger side of the bounding box of its corners, k uniform in DOC_CROP_K; the centre of the
+    box moved by up to DOC_CROP_SHIFT of the side in x and in y; the crop moved into the image, and not past the document,
+    so it holds the whole document (k >= 1.4 leaves room for the shift of 0.1 of the side: the side never has to grow to hold it).
+    No document: side uniform in EMPTY_CROP_SIDE, position uniform among those that fit. take: uniforms[:, 0] < probability, and
+    not a document whose crop would be the whole image (side >= 1: the sample stays as it is) or a point (side 0: no scale).
+    """
+    corners = tf.reshape(tf.cast(coords, tf.float32), [-1, 4, 2])
+    low, high = tf.reduce_min(corners, axis=1), tf.reduce_max(corners, axis=1)                     # box of the document, [B, 2]
+    larger = tf.reduce_max(high - low, axis=-1)
+    document = has_doc > 0.5
+    k = DOC_CROP_K[0] + uniforms[:, 1] * (DOC_CROP_K[1] - DOC_CROP_K[0])
+    side_doc = k * larger
+    centre = (low + high) / 2.0 + (2.0 * uniforms[:, 2:4] - 1.0) * DOC_CROP_SHIFT * side_doc[:, None]
+    start_doc = tf.minimum(tf.maximum(centre - side_doc[:, None] / 2.0, tf.maximum(high - side_doc[:, None], 0.0)),
+                           tf.minimum(low, 1.0 - side_doc[:, None]))
+    side_empty = EMPTY_CROP_SIDE[0] + uniforms[:, 1] * (EMPTY_CROP_SIDE[1] - EMPTY_CROP_SIDE[0])
+    start_empty = uniforms[:, 2:4] * (1.0 - side_empty[:, None])
+    side = tf.where(document, side_doc, side_empty)
+    start = tf.where(document[:, None], start_doc, start_empty)
+    take = (uniforms[:, 0] < probability) & (side < 1.0) & (side > 1e-6)
+    return start[:, 0], start[:, 1], side, take
+
+
+def crop_coords(coords, has_doc, x0, y0, side, take):
+    """The labels in the crop: (corner - (x0, y0)) / side for the documents that are taken, in [0, 1] and in the same order; every
+    other sample as it was."""
+    corners = tf.reshape(coords, [-1, 4, 2])
+    moved = (corners - tf.stack([x0, y0], axis=-1)[:, None, :]) / side[:, None, None]
+    moved = tf.clip_by_value(tf.reshape(moved, [-1, 8]), 0.0, 1.0)
+    return tf.where((take & (has_doc > 0.5))[:, None], moved, coords)
+
+
+def crop_matrix(start, side, n_in, n_out):
+    """
+    [B, n_out, n_in]: per sample the weights of the antialiased bilinear resize of the window that begins at `start` and is `side` long
+    (fractions of the n_in pixels) to n_out pixels: a triangle around the centre of each output pixel, as wide as the reduction
+    factor when the window is reduced, plain bilinear (one pixel wide) when it is enlarged, normalized to sum 1 (Pillow's
+    BILINEAR with a box). The whole image is reduction_matrix.
+    """
+    scale = side * n_in / n_out                                                                         # source pixels per output pixel, [B]
+    centres = start[:, None] * n_in + (tf.range(n_out, dtype=tf.float32)[None, :] + 0.5) * scale[:, None]   # [B, n_out]
+    width = tf.maximum(scale, 1.0)[:, None, None]
+    weights = tf.maximum(0.0, 1.0 - tf.abs(tf.range(n_in, dtype=tf.float32)[None, None, :] + 0.5 - centres[:, :, None]) / width)
+    return weights / tf.reduce_sum(weights, axis=-1, keepdims=True)
+
+
+def crop_images(images, x0, y0, side, size):
+    """[B, S, S, 3] -> [B, size, size, 3]: the square window (x0, y0, side) of each image resized to size (crop_matrix): two products
+    with per-sample matrices, no resize operation, so XLA compiles it."""
+    rows = crop_matrix(y0, side, images.shape[1], size)
+    columns = crop_matrix(x0, side, images.shape[2], size)
+    return tf.einsum("bpw,bowc->bopc", columns, tf.einsum("boh,bhwc->bowc", rows, images))
+
+
 def batch_metrics(coords_pred, coords_gt, has_doc, img_size):
     """
     Mean box IoU and mean corner error (px) over the samples with a document: Trainer._batch_metrics.
@@ -733,9 +802,11 @@ class FastLoop:
     # ---------------------------------------------------------------- steps
     def _prepare(self, images_u8, coords, has_doc):
         """
-        The input of one batch: normalization, augmentation, mixup. With --augment_size the images are S px and the
+        The input of one batch: normalization, augmentation, mixup, --doc_crops. With --augment_size the images are S px and the
         augmentation runs on them; the student's input is then their reduction to --img_size (reduce_images), and with
-        --distill_from the augmented S-px image itself is returned as a fourth value, the teacher's input.
+        --distill_from the augmented S-px image itself is returned as a fourth value, the teacher's input. With --doc_crops
+        the samples taken are replaced, after the augmentation, by the crop (doc_crop_window) of the image the student's input comes
+        from, resized to --img_size, and for the teacher to --augment_size; their labels are those of the crop.
         """
         args = self.args
         before = args.augment and getattr(args, "fix_photometry", False)      # --fix_photometry
@@ -754,8 +825,18 @@ class FastLoop:
         if args.mixup_alpha > 0:
             images, coords, has_doc = self.trainer.apply_mixup(images, coords, has_doc)
         full = images
+        crop = None
+        if getattr(args, "doc_crops", 0) > 0:                                  # --doc_crops
+            x0, y0, side, take = doc_crop_window(coords, has_doc, tf.random.uniform([tf.shape(coords)[0], 4]), args.doc_crops)
+            crop = (x0, y0, side)
+            coords = crop_coords(coords, has_doc, x0, y0, side, take)
+            take = take[:, None, None, None]
         if getattr(args, "augment_size", 0):
             images = reduce_images(images, args.img_size)
+        if crop is not None:                                                   # the student's crop straight from the image it would reduce
+            images = tf.where(take, crop_images(full, *crop, args.img_size), images)
+            if getattr(args, "distill_from", None):                            # the teacher's view of the same crop, at its own size
+                full = tf.where(take, crop_images(full, *crop, full.shape[1]), full)
         if getattr(args, "distill_from", None):
             return images, coords, has_doc, full
         return images, coords, has_doc
@@ -1134,6 +1215,17 @@ def build_fast_parser():
                              "of sigmoid(logit / T) against the teacher's). 0 turns the term off")
     parser.add_argument("--distill_score_tau", type=float, default=2.0,
                         help="T, the temperature of the presence distillation")
+    parser.add_argument("--worst_corner", type=float, default=0.0,
+                        help="W (0 to 1; 0 = off): the coordinate loss of a document is (1 - W) * the mean over its four corners + "
+                             "W * the largest of the four, a corner's loss being the mean of its |dx| and |dy|; same sample weights "
+                             "and normalization. Nothing else of the loss changes")
+    parser.add_argument("--doc_crops", type=float, default=0.0,
+                        help="P (0 to 1; 0 = off): with probability P a training sample is replaced, after the augmentation, by a "
+                             "square crop of its document: side k times the larger side of the document's box, k uniform in "
+                             "[1.4, 2.0], centre moved up to 10%% of the side, the crop kept in the image and holding the whole "
+                             "document (a document that fills the frame is left as it is). A scene without a document: a random "
+                             "square crop, side 0.35 to 0.75 of the image. Resized to the input (--augment_size: from the S-px "
+                             "image; the teacher sees the same crop at S px); the labels follow")
     schedule = parser._option_string_actions["--lr_schedule"]       # an option of train_ultra.py: one more value here
     schedule.choices = [*schedule.choices, "drops"]
     schedule.help += "; 'drops': reduced at the epochs of --lr_drops"
@@ -1206,6 +1298,12 @@ def main():
         changed = [f"--{n}" for n in ("distill_simcc", "distill_score", "distill_score_tau") if getattr(args, n) != parser.get_default(n)]
         if changed:
             parser.error(f"{' '.join(changed)} without --distill_from: they are the weights of the distillation of a teacher")
+    if not 0.0 <= args.worst_corner <= 1.0:
+        parser.error(f"--worst_corner {args.worst_corner}: a weight between 0 (off) and 1")
+    if not 0.0 <= args.doc_crops <= 1.0:
+        parser.error(f"--doc_crops {args.doc_crops}: a probability between 0 (off) and 1")
+    if args.doc_crops > 0 and args.mixup_alpha > 0:
+        parser.error("--doc_crops with --mixup_alpha: a mixed image has two documents, none to crop around")
     if args.fix_edge_target and args.label_smoothing > 0:
         parser.error("--fix_edge_target makes the expected bin equal to the label; the uniform part of --label_smoothing would move it again")
     if (args.lr_schedule == "drops") != (args.lr_drops is not None):
@@ -1309,6 +1407,7 @@ def main():
     trainer.hard_weight_on_score = args.hard_mining_score
     trainer.fix_edge_target = args.fix_edge_target
     trainer.aux_mask = args.aux_mask
+    trainer.worst_corner = args.worst_corner
     teacher = None
     if args.distill_from:                       # after the student and its optimizer: the student's initial weights are the seed's
         teacher, run["teacher"] = load_teacher(args.distill_from)
@@ -1345,6 +1444,10 @@ def main():
                          "presence_mining", "aux_mask") if getattr(args, k)]
     print(f"gradino-1 options: {' '.join('--' + k for k in fixes) or 'none'}; use_gau={args.use_gau}; "
           f"small_doc_repeat={args.small_doc_repeat}", flush=True)
+    if args.worst_corner > 0:
+        print(f"--worst_corner {args.worst_corner}: coordinate loss = {1 - args.worst_corner:.3g} x mean of the four corners + {args.worst_corner:.3g} x the worst", flush=True)
+    if args.doc_crops > 0:
+        print(f"--doc_crops {args.doc_crops}: a training sample is replaced by a crop around its document with this probability", flush=True)
     if args.augment_size:
         print(f"--augment_size {args.augment_size}: images cached and augmented at {args.augment_size} px, the student's input reduced "
               f"to {args.img_size} px (validation images too)", flush=True)

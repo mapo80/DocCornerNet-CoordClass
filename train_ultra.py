@@ -1213,6 +1213,8 @@ class Trainer:
         # train_fast.py --distill_from: weights of the distilled terms in the SimCC and presence losses (0: term off) and the
         # temperature of the presence one; they act when _compute_loss gets the outputs of a teacher
         self.distill_simcc, self.distill_score, self.distill_tau = 0.0, 0.0, 2.0
+        # train_fast.py --worst_corner: W of the coordinate loss, (1 - W) * the mean over the four corners + W * the worst one (0: off)
+        self.worst_corner = 0.0
         self.label_smoothing_tf = tf.constant(label_smoothing, dtype=tf.float32)
         self.mixup_alpha_tf = tf.constant(mixup_alpha, dtype=tf.float32)
 
@@ -1306,6 +1308,10 @@ class Trainer:
             teacher: Optional float32 logits of a teacher for the same images ({"simcc_x", "simcc_y", "score_logit"}, any
                 number of bins; train_fast.py --distill_from). They are constants here: nothing flows back to them.
 
+        With worst_corner W > 0 (train_fast.py --worst_corner) the coordinate loss of a sample is (1 - W) * the mean over its
+        four corners + W * the largest of the four, a corner's loss being the mean of its |dx| and |dy|; the same sample
+        weights and normalization.
+
         Returns total loss, predicted coords, SimCC, coord and presence losses, presence logit, and with aux_mask the
         loss of the document mask (None without), which the total includes times AUX_MASK_WEIGHT. The SimCC and presence
         values returned are the supervised ones. With a teacher an eighth value follows: the distilled SimCC and
@@ -1352,6 +1358,11 @@ class Trainer:
         # Coord loss per sample
         loss_per_coord = tf.abs(coords_pred - coords_gt)
         loss_per_sample = tf.reduce_mean(loss_per_coord, axis=-1)  # [B]
+        if self.worst_corner > 0:
+            # a corner's loss is the mean of its |dx| and |dy|, the way the mean above takes them: the mean of the four
+            # corner losses is loss_per_sample, and W moves weight from that mean to the largest of the four
+            per_corner = tf.reduce_mean(tf.reshape(loss_per_coord, [-1, 4, 2]), axis=-1)  # [B, 4]
+            loss_per_sample = (1.0 - self.worst_corner) * loss_per_sample + self.worst_corner * tf.reduce_max(per_corner, axis=-1)
 
         # Apply sample weights if provided (OHEM)
         # CRITICAL: Normalize by number of positive samples, NOT by sum of weights

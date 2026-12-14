@@ -37,6 +37,15 @@
 #   from 0 to 1, weigh the teacher in the SimCC loss and in the presence loss: (1 - W) * supervised + W * the teacher's;
 #   0 turns that term off (not both); they need DISTILL_FROM. The temperature of the presence term (--distill_score_tau,
 #   default 2) goes after the recipe as an argument. Unset: the recipe as it was.
+#   WORST_CORNER=W (--worst_corner, from 0 to 1): the coordinate loss of a document is (1 - W) * the mean over its four corners
+#   + W * the worst of the four (a corner's loss: the mean of its |dx| and |dy|), with the same sample weights; the SimCC,
+#   presence, mask and distillation terms do not change. 0 or unset: the recipe as it was. Proposed: 0.25.
+#   DOC_CROPS=P (--doc_crops, from 0 to 1): with probability P a training sample is replaced, after the augmentation, by a
+#   square crop around its document (side 1.4 to 2.0 times the larger side of the document's box, centre moved up to 10% of
+#   the side, document always inside; a document that fills the frame stays as it is), or, with no document, by a random
+#   square crop of 0.35 to 0.75 of the image; labels and mask follow. With AUGMENT_SIZE the crop is taken from the S-px image
+#   and resized to the input; with DISTILL_FROM the teacher sees the same crop at S px. Not with --mixup_alpha. 0 or unset: the
+#   recipe as it was. Proposed: 0.2.
 #   SEED (default 0), CACHE_DIR (default <output_dir>/cache).
 #   The remaining arguments go to train_fast.py and win over the recipe.
 #
@@ -157,6 +166,14 @@ weight() {      # $1 variable of a weight of the distillation, $2 its option
 weight DISTILL_SIMCC --distill_simcc
 weight DISTILL_SCORE --distill_score
 [ "${DISTILL_SIMCC-x}${DISTILL_SCORE-x}" != "00" ] || { echo "DISTILL_SIMCC=0 with DISTILL_SCORE=0: nothing to distill"; exit 1; }
+probability() {      # $1 variable of a number from 0 to 1, $2 its option: added unless it is 0 (off)
+    [ -n "${!1+set}" ] || return 0
+    [[ ${!1} =~ ^(0|1|0\.[0-9]+|1\.0+)$ ]] || { echo "$1 must be a number from 0 to 1"; exit 1; }
+    [[ ${!1} =~ ^0(\.0+)?$ ]] || EXP_ARGS+=("$2" "${!1}")
+}
+EXP_ARGS=()
+probability WORST_CORNER --worst_corner
+probability DOC_CROPS --doc_crops
 LR_ARGS=(--lr_schedule plateau)
 [ -z "${LR_DROPS:-}" ] || LR_ARGS=(--lr_schedule drops --lr_drops "$LR_DROPS")
 
@@ -174,4 +191,4 @@ python -u "$HERE/train_fast.py" \
     --augment --rotation_range 10.0 --perspective_intensity 0.03 --mixup_alpha 0.0 --ema_decay 0.999 \
     --hard_mining --hard_mining_score --hard_mining_weight 2.5 --hard_mining_threshold 12.0 \
     --hard_mining_top_k 0.0 --hard_mining_start 0.15 \
-    ${FIX_ARGS[@]+"${FIX_ARGS[@]}"} ${KD_ARGS[@]+"${KD_ARGS[@]}"} "$@" 2>&1 | tee "$OUT/$NAME.log"
+    ${FIX_ARGS[@]+"${FIX_ARGS[@]}"} ${KD_ARGS[@]+"${KD_ARGS[@]}"} ${EXP_ARGS[@]+"${EXP_ARGS[@]}"} "$@" 2>&1 | tee "$OUT/$NAME.log"

@@ -68,7 +68,7 @@ OFF_CONFIG_SHA = "db439aa8a7823048926102d7ebcd89b278f08c686aca8dbe8f8206e9bccd7d
 OFF_RUN_KEYS = ["code", "command", "cwd", "data", "environment", "started"]
 OFF_DATA_KEYS = ["dataset", "dataset_files_sha1", "extra_data", "lists", "splits"]
 PATHS = ("run", "output_dir", "hf_dataset", "command", "cache_dir")
-NEW_OPTIONS = ("augment_size", "distill_from", "distill_simcc", "distill_score", "distill_score_tau")
+NEW_OPTIONS = ("augment_size", "distill_from", "distill_simcc", "distill_score", "distill_score_tau", "worst_corner", "doc_crops")
 # train_recipe.sh before the change: the command of the plain recipe and of MODEL=slim, {tmp} the folder of the test.
 RECIPE_BEFORE = {
     "production": ["--hf_dataset", "{tmp}/ds", "--output_dir", "{tmp}/out", "--experiment_name", "name", "--seed", "0", "--cache_dir", "{tmp}/out/cache",
@@ -718,7 +718,8 @@ def test_off():
     kept = {k: v for k, v in config.items() if k not in PATHS and k not in NEW_OPTIONS}
     assert hashlib.sha256(json.dumps(kept, sort_keys=True).encode()).hexdigest() == OFF_CONFIG_SHA, "a value of config.json changed"
     assert sorted(config["run"]) == OFF_RUN_KEYS and sorted(config["run"]["data"]) == OFF_DATA_KEYS, "run record keys"
-    assert (config["augment_size"], config["distill_from"]) == (0, None), f"defaults {config['augment_size']}, {config['distill_from']}"
+    assert (config["augment_size"], config["distill_from"], config["worst_corner"], config["doc_crops"]) == (0, None, 0.0, 0.0), \
+        f"defaults {config['augment_size']}, {config['distill_from']}, {config['worst_corner']}, {config['doc_crops']}"
     assert "loss_distill_simcc" not in history["train"][0] and "loss_mask" not in history["train"][0], "history keys"
     return (f"recipe commands unchanged ({recipe}), models {SD.SLIM[0]:,}/{SD.PRODUCTION[0]:,} weights as before, short run: weights {OFF_WEIGHTS[:12]}, "
             f"history {OFF_HISTORY[:12]}, {len(OFF_CONFIG_KEYS)} config keys as before + {len(NEW_OPTIONS)} new options")
