@@ -5,10 +5,18 @@
 #
 #   <run_dir>: the folder of a run (config.json and best_model.weights.h5, as train_recipe.sh writes them). The
 #   model is the one its config.json describes (score_pool included; a config.json without it: avg), without the
-#   mask branch of a run trained with aux_mask (loaded with the weights, not exported).
+#   mask branch of a run trained with aux_mask (loaded with the weights, not exported) unless score_pool avg_mask
+#   reads it (exported then, but not as an output).
 #   [dataset_dir]: DocCornerDataset (parquet split folders); default: hf_dataset of <run_dir>/config.json.
 #   Writes <run_dir>/<experiment_name>_int8_simcc_app.tflite, and stops if that file exists. PYTHON (default
-#   python) is the interpreter, with TensorFlow.
+#   python) is the interpreter, with TensorFlow. BIAS_CORRECTION=N (default: unset, off): N passes of
+#   export_tflite_int8.py --bias_correction (empirical bias correction of the backbone, measured on the first 200
+#   calibration images; same nodes, weights, input and outputs): the presence logit of the int8 model closer to the
+#   float one (gradino 7, int8_presenza). SCORE_OFFSET=X (default: unset, none): export_tflite_int8.py
+#   --score_offset X, the presence threshold built into the model: X is added to the bias of the layer of
+#   score_logit (score_pool avg), so logit 0 (confidence 0.5, the application's) is the logit -X of the model without
+#   it; for a threshold t (logit) found on val, SCORE_OFFSET=-t makes the file a direct replacement of the production
+#   one. With 0 or unset, the file is the same byte for byte.
 #
 # The model: int8 input and outputs, SimCC logits packed as [1, num_bins, 8] (x0..x3 then y0..y3) and the
 # presence logit [1, 1], batch fixed at 1 (every node in one XNNPACK partition), average pooling as depthwise
@@ -22,7 +30,7 @@
 # file of that run, v2_recipe_224_r2_int8_simcc.tflite (c5222083...), is the same export without --static_batch
 # and with --global_pool_impl dwconv_full: batch dynamic, 135 operators, not what the application loads.
 set -euo pipefail
-[ $# -ge 1 ] || { sed -n '2,23p' "$0"; exit 1; }
+[ $# -ge 1 ] || { sed -n '2,32p' "$0"; exit 1; }
 RUN=$1
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY=${PYTHON:-python}
@@ -39,5 +47,7 @@ OUT="$RUN/${NAME}_int8_simcc_app.tflite"
     --quantization int8 --io_dtype int8 --output_dtype int8 \
     --output_format simcc_logits --simcc_packed_layout bins_first --static_batch \
     --axis_mean_impl dwconv_full --global_pool_impl dwconv_strided --score_pool_impl auto \
+    ${BIAS_CORRECTION:+--bias_correction "$BIAS_CORRECTION"} \
+    ${SCORE_OFFSET:+--score_offset "$SCORE_OFFSET"} \
     --output "$OUT"
 echo "$OUT"

@@ -236,6 +236,31 @@ def parse_args():
         action="store_true",
         help="Use static batch_size=1 for full XNNPACK delegation (recommended for INT8 performance)",
     )
+    p.add_argument(
+        "--bias_correction",
+        type=int,
+        default=0,
+        help=(
+            "Passes of empirical bias correction of the int8 export (0: off). Each pass measures, on the first "
+            "--bias_correction_images calibration images, the mean per-channel error each conv(+BN)(+ReLU6) node of the "
+            "MobileNetV2 backbone adds in int8 (its int8 output minus the float node on its dequantized int8 input), "
+            "subtracts it from the beta of the node's BatchNormalization and converts again. Same nodes and weights."
+        ),
+    )
+    p.add_argument(
+        "--score_offset",
+        type=float,
+        default=0.0,
+        help=(
+            "Constant added to the bias of the Dense layer of score_logit before the conversion (0: nothing, the file is "
+            "the one without the option, byte for byte): the presence threshold built into the model. The application "
+            "accepts a document when the logit is above 0; with the lowest threshold t of the logit that allows N false "
+            "documents, --score_offset -t makes logit 0 that threshold. The corners, the nodes, the input and the outputs "
+            "do not change. Only for score_pool 'avg' (the logit is the one Dense layer)."
+        ),
+    )
+    p.add_argument("--bias_correction_images", type=int, default=200,
+                   help="Calibration images (the first ones) on which --bias_correction measures the errors")
     return p.parse_args()
 
 
@@ -497,8 +522,157 @@ def _copy_weights_by_path(src: keras.Model, dst: keras.Model) -> None:
             print(f"  - {p}")
 
 
+def apply_score_offset(model: keras.Model, offset: float, score_pool: str = "avg") -> None:
+    """
+    --score_offset: add `offset` to the bias of the Dense layer `score_logit`, so the presence logit moves by `offset`
+    and nothing else does. Only for score_pool 'avg' (the logit is that Dense layer on the mean of C5): for the other
+    poolings it is not one bias alone (avgmax* read more features, avg_mask adds the term of the mask) and the
+    option is refused.
+    """
+    offset = float(offset)
+    if not np.isfinite(offset):
+        raise ValueError(f"--score_offset must be finite, got {offset}")
+    if score_pool != "avg":
+        raise ValueError(f"--score_offset is for score_pool 'avg' (the logit is the bias of one Dense layer); "
+                         f"score_pool {score_pool!r} is not supported")
+    layer = model.get_layer("score_logit")
+    if type(layer).__name__ != "Dense" or layer.bias is None or tuple(layer.bias.shape) != (1,):
+        raise ValueError("--score_offset: score_logit is not a Dense layer with one bias")
+    layer.bias.assign(layer.bias.numpy() + np.float32(offset))
+
+
+def bias_correction_units(model: keras.Model):
+    """
+    The nodes --bias_correction corrects: every conv(+BN)(+ReLU6) of the MobileNetV2 backbone (Conv1, expanded_conv,
+    expand/depthwise/project of blocks 1-16, Conv_1), as (layer of its output, its BatchNormalization, the layer it reads
+    or None for the model input, ReLU6 after it). Raises ValueError for a model without that backbone.
+    """
+    names = {layer.name for layer in model.layers}
+    units = [("Conv1_relu", "bn_Conv1", None, True),
+             ("expanded_conv_depthwise_relu", "expanded_conv_depthwise_BN", "Conv1_relu", True),
+             ("expanded_conv_project_BN", "expanded_conv_project_BN", "expanded_conv_depthwise_relu", False)]
+    prev = "expanded_conv_project_BN"
+    block = 1
+    while f"block_{block}_expand" in names:
+        p = f"block_{block}_"
+        units += [(p + "expand_relu", p + "expand_BN", prev, True), (p + "depthwise_relu", p + "depthwise_BN", p + "expand_relu", True),
+                  (p + "project_BN", p + "project_BN", p + "depthwise_relu", False)]
+        prev = p + "add" if p + "add" in names else p + "project_BN"
+        block += 1
+    units.append(("out_relu", "Conv_1_bn", prev, True))
+    missing = sorted({n for u in units for n in u[:3] if n is not None} - names)
+    if missing or block == 1:
+        raise ValueError(f"--bias_correction needs the MobileNetV2 backbone (layers missing: {missing[:5]})")
+    return units
+
+
+def _tflite_tensor(interpreter, layer: str):
+    """The details of the int8 tensor that a node of the converted model writes for a Keras layer (the first part of
+    the TFLite tensor name holds `/<layer>_N/`)."""
+    import re
+
+    pattern = re.compile(rf"/{re.escape(layer)}(_\d+)?/")
+    written = {o for op in interpreter._get_ops_details() for o in op["outputs"]}  # pylint: disable=protected-access
+    found = [t for t in interpreter.get_tensor_details()
+             if t["index"] in written and pattern.search(t["name"].split(";")[0])]
+    if not found:
+        raise KeyError(f"no tensor of {layer} in the converted model")
+    return found[-1]
+
+
+def measure_bias(reference: keras.Model, tflite_model: bytes, images, units, interpreter_threads: int = 1):
+    """
+    Mean error per channel that each node adds in int8: its int8 output minus the node of `reference` (the float model
+    to imitate) on the dequantized int8 input of the node, over `images` ([1,H,W,3] float in the domain of the model
+    input); for a node followed by ReLU6 only where the float output is inside (s, 6 - s), s the output scale (the
+    linear zone, where a shift of the bias moves the output). {output layer: (mean error, values counted)} per channel.
+    """
+    interp = tf.lite.Interpreter(
+        model_content=tflite_model, num_threads=interpreter_threads, experimental_preserve_all_tensors=True,
+        experimental_op_resolver_type=tf.lite.experimental.OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES)
+    interp.allocate_tensors()
+    inp = interp.get_input_details()[0]
+    in_scale, in_zero = inp["quantization"]
+    layers = sorted({u[0] for u in units} | {u[2] for u in units if u[2]})
+    tensors = {n: _tflite_tensor(interp, n) for n in layers}
+    nodes = {u[0]: keras.Model(reference.input if u[2] is None else reference.get_layer(u[2]).output,
+                               reference.get_layer(u[0]).output) for u in units}
+    sums = {u[0]: [0.0, 0.0] for u in units}
+    chunk = 20
+    for start in range(0, len(images), chunk):
+        got, inputs = {n: [] for n in layers}, []
+        for x in images[start:start + chunk]:
+            if inp["dtype"] in (np.int8, np.uint8):
+                info = np.iinfo(inp["dtype"])
+                xq = np.clip(np.round(x / in_scale) + in_zero, info.min, info.max).astype(inp["dtype"])
+                inputs.append((xq.astype(np.float32) - in_zero) * in_scale)
+            else:
+                xq = x.astype(np.float32)
+                inputs.append(xq)
+            interp.set_tensor(inp["index"], xq)
+            interp.invoke()
+            for n in layers:
+                scale, zero = tensors[n]["quantization"]
+                got[n].append((interp.get_tensor(tensors[n]["index"]).astype(np.float32) - zero) * scale)
+        for out, _bn, src, relu6 in units:
+            f = nodes[out](np.concatenate(inputs) if src is None else np.concatenate(got[src])).numpy()
+            q = np.concatenate(got[out]).reshape(f.shape)
+            s = tensors[out]["quantization"][0]
+            keep = ((f > s) & (f < 6.0 - s)) if relu6 else np.ones(f.shape, bool)
+            c = f.shape[-1]
+            sums[out][0] = sums[out][0] + ((q - f) * keep).reshape(-1, c).sum(0)
+            sums[out][1] = sums[out][1] + keep.reshape(-1, c).sum(0)
+    return {k: (v[0] / np.maximum(v[1], 1), v[1]) for k, v in sums.items()}
+
+
+def apply_bias_correction(model: keras.Model, units, bias, min_count: int = 50) -> None:
+    """Subtract the measured error from the beta of each node's BatchNormalization (channels with fewer than min_count
+    values in the linear zone are left as they are)."""
+    for out, bn, _src, _relu6 in units:
+        error, count = bias[out]
+        beta = model.get_layer(bn).beta
+        beta.assign(beta.numpy() - np.where(count >= min_count, error, 0.0).astype(np.float32))
+
+
+def bias_correct(export_model, infer_model, converter, tflite_model, representative_dataset, args):
+    """
+    --bias_correction: N passes of measure_bias (against the float model of the weights: the betas of before are put
+    back while measuring) and apply_bias_correction, each followed by a conversion with the settings of `converter`.
+    Returns the last converted model.
+    """
+    import itertools
+
+    units = bias_correction_units(export_model)
+    images = [np.asarray(b[0], np.float32) for b in itertools.islice(representative_dataset(), int(args.bias_correction_images))]
+    betas = {bn: export_model.get_layer(bn).beta for _o, bn, _s, _r in units}
+    original = {bn: v.numpy().copy() for bn, v in betas.items()}
+    for k in range(1, int(args.bias_correction) + 1):
+        corrected = {bn: v.numpy().copy() for bn, v in betas.items()}
+        for bn, v in betas.items():
+            v.assign(original[bn])
+        bias = measure_bias(export_model, tflite_model, images, units, int(args.threads))
+        for bn, v in betas.items():
+            v.assign(corrected[bn])
+        apply_bias_correction(export_model, units, bias)
+        worst = max(units, key=lambda u: float(np.abs(bias[u[0]][0]).max()))[0]
+        print(f"bias correction pass {k}: {len(units)} nodes, {len(images)} images; largest mean error "
+              f"{float(np.abs(bias[worst][0]).max()):.4f} ({worst}), mean over the channels "
+              f"{float(np.mean([np.abs(bias[u[0]][0]).mean() for u in units])):.4f}", flush=True)
+        again = tf.lite.TFLiteConverter.from_keras_model(infer_model)
+        for key in ("optimizations", "representative_dataset", "inference_input_type", "inference_output_type",
+                    "_experimental_lower_tensor_list_ops"):
+            setattr(again, key, getattr(converter, key))
+        again.target_spec.supported_ops = converter.target_spec.supported_ops
+        tflite_model = again.convert()
+    return tflite_model
+
+
 def main():
     args = parse_args()
+    if not np.isfinite(args.score_offset):
+        raise SystemExit("--score_offset must be finite")
+    if args.bias_correction > 0 and (args.quantization != "int8" or args.allow_float_fallback):
+        raise SystemExit("--bias_correction is for the full int8 export (--quantization int8, no float fallback)")
 
     ckpt = Path(args.checkpoint)
     cfg = find_config(ckpt)
@@ -541,6 +715,8 @@ def main():
         f"  axis_mean_impl={args.axis_mean_impl} global_pool_impl={args.global_pool_impl} score_pool_impl={args.score_pool_impl}"
     )
     print(f"  simcc_packed_layout={args.simcc_packed_layout}")
+    print(f"  bias_correction={args.bias_correction}")
+    print(f"  score_offset={args.score_offset}")
 
     # MobileNetV3 INT8: TFLite lowers hard-swish to HARD_SWISH, which XNNPACK does not
     # delegate in quantized graphs. Use a numerically-equivalent implementation that
@@ -554,7 +730,9 @@ def main():
     # NOTE: we load weights into the "standard" model first for compatibility with checkpoints,
     # then copy them into an XNNPACK-friendly variant that avoids EXPAND_DIMS patterns from Conv1D.
     # A run trained with --aux_mask has the weights of the mask branch too: the training model is built with it to load
-    # them, the export model without it (its weights are those of the other layers, copied by path).
+    # them, the export model without it (its weights are those of the other layers, copied by path), unless score_pool
+    # avg_mask reads the max of the mask: then the export model keeps the branch (not the map as an output).
+    score_pool = str(cfg.get("score_pool", "avg"))
     base_model = create_model(
         backbone=backbone,
         alpha=alpha,
@@ -571,7 +749,7 @@ def main():
         fc_expansion_dim=fc_expansion_dim,
         score_from=str(cfg.get("score_from", "c5")),
         score_ch=int(cfg.get("score_ch", 0)),
-        score_pool=str(cfg.get("score_pool", "avg")),
+        score_pool=score_pool,
         aux_mask=bool(cfg.get("aux_mask", False)),
     )
     base_model.load_weights(str(weights_path))
@@ -598,7 +776,9 @@ def main():
         fc_expansion_dim=fc_expansion_dim,
         score_from=str(cfg.get("score_from", "c5")),
         score_ch=int(cfg.get("score_ch", 0)),
-        score_pool=str(cfg.get("score_pool", "avg")),
+        score_pool=score_pool,
+        aux_mask=score_pool == "avg_mask",
+        score_mask_impl="fc",   # avg_mask: the sum as one FULLY_CONNECTED, delegated by XNNPACK whatever w_m (model.ScoreMaskSum)
         conv1d_as_conv2d=True,
         axis_mean_impl=str(args.axis_mean_impl),
         global_pool_impl=str(args.global_pool_impl),
@@ -611,6 +791,9 @@ def main():
         ),
     )
     _copy_weights_by_path(base_model, export_model)
+    if args.score_offset != 0.0:
+        apply_score_offset(export_model, args.score_offset, score_pool)
+        print(f"  score_offset: {args.score_offset!r} added to the bias of score_logit")
 
     if args.static_batch:
         print(f"  static_batch=True (full XNNPACK delegation for INT8)")
@@ -697,6 +880,9 @@ def main():
 
     print("\nConverting...")
     tflite_model = converter.convert()
+
+    if args.bias_correction > 0:
+        tflite_model = bias_correct(export_model, infer_model, converter, tflite_model, representative_dataset, args)
 
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
