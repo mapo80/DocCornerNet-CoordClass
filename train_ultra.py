@@ -585,7 +585,7 @@ def app_resize(image_bytes, size):
 
 
 def load_dataset_from_parquet(parquet_dir: str, split, img_size: int, num_workers: int = 8, resize: str = "linear",
-                              only: dict = None):
+                              only: dict = None, images_out=None):
     """
     Load dataset directly from local Parquet files (no HF caching).
 
@@ -600,6 +600,9 @@ def load_dataset_from_parquet(parquet_dir: str, split, img_size: int, num_worker
         only: if given, the file names to load, each with the element of `split` it is read from
               ({name: split}). Each shard keeps only those rows as soon as it is read: the other images are
               neither kept nor decoded. Every name must be found, once.
+        images_out: if given, a function from the shape of the image array to the (uint8) array the images are decoded
+                    into, instead of numpy.empty: train_fast.py gives the file of its cache, so that the decoded images
+                    are never held in memory next to a copy of them.
 
     Returns:
         images: np.ndarray [N, H, W, 3] uint8
@@ -729,7 +732,7 @@ def load_dataset_from_parquet(parquet_dir: str, split, img_size: int, num_worker
     print(f"  Column extraction: {extract_time:.1f}s", flush=True)
 
     # Pre-allocate image array
-    images = np.empty((n_samples, img_size, img_size, 3), dtype=np.uint8)
+    images = images_out((n_samples, img_size, img_size, 3)) if images_out else np.empty((n_samples, img_size, img_size, 3), dtype=np.uint8)
 
     # Use OpenCV for faster decoding (3-5x faster than PIL)
     import cv2
@@ -792,7 +795,7 @@ def load_dataset_from_parquet(parquet_dir: str, split, img_size: int, num_worker
 
 
 def load_hf_dataset_to_numpy(hf_dataset: str, split, img_size: int, num_workers: int = 64, resize: str = "linear",
-                             only: dict = None):
+                             only: dict = None, images_out=None):
     """
     Load dataset from HuggingFace (Hub or local Parquet files).
 
@@ -804,6 +807,7 @@ def load_hf_dataset_to_numpy(hf_dataset: str, split, img_size: int, num_workers:
         num_workers: Number of workers for parallel processing
         only: the file names to load and the split each is read from (local Parquet directory only), see
               load_dataset_from_parquet
+        images_out: where the images are decoded into, see load_dataset_from_parquet
 
     Returns:
         images: np.ndarray [N, H, W, 3] uint8
@@ -821,7 +825,7 @@ def load_hf_dataset_to_numpy(hf_dataset: str, split, img_size: int, num_workers:
     if is_local_path:
         hf_path = Path(hf_dataset)
         if hf_path.exists() and hf_path.is_dir():
-            return load_dataset_from_parquet(str(hf_path), split, img_size, num_workers, resize, only)
+            return load_dataset_from_parquet(str(hf_path), split, img_size, num_workers, resize, only, images_out)
         else:
             raise FileNotFoundError(
                 f"Local dataset directory not found: {hf_path.absolute()}\n"
@@ -847,7 +851,7 @@ def load_hf_dataset_to_numpy(hf_dataset: str, split, img_size: int, num_workers:
     print(f"  Found {n_samples} samples in {split} split", flush=True)
 
     # Pre-allocate arrays
-    images = np.empty((n_samples, img_size, img_size, 3), dtype=np.uint8)
+    images = images_out((n_samples, img_size, img_size, 3)) if images_out else np.empty((n_samples, img_size, img_size, 3), dtype=np.uint8)
     coords = np.zeros((n_samples, 8), dtype=np.float32)
     has_doc = np.zeros(n_samples, dtype=np.float32)
     names = list(hf_ds["filename"])
@@ -1119,7 +1123,7 @@ class EMAModel:
 # ============================================================================
 
 from model import create_model, create_inference_model, score_mask_gain
-from losses import edge_exact_targets, gaussian_1d_targets
+from losses import edge_exact_targets, gaussian_1d_targets, redistribute_bins
 from metrics import ValidationMetrics
 from dataset import tf_augment_batch
 
@@ -1206,6 +1210,9 @@ class Trainer:
         self.hard_weight_on_score = False
         # --aux_mask: the model has the output mask_logit, and the loss its term (AUX_MASK_WEIGHT x aux_mask_loss)
         self.aux_mask = False
+        # train_fast.py --distill_from: weights of the distilled terms in the SimCC and presence losses (0: term off) and the
+        # temperature of the presence one; they act when _compute_loss gets the outputs of a teacher
+        self.distill_simcc, self.distill_score, self.distill_tau = 0.0, 0.0, 2.0
         self.label_smoothing_tf = tf.constant(label_smoothing, dtype=tf.float32)
         self.mixup_alpha_tf = tf.constant(mixup_alpha, dtype=tf.float32)
 
@@ -1284,7 +1291,7 @@ class Trainer:
 
         return mixed_images, mixed_coords, mixed_has_doc
 
-    def _compute_loss(self, images, coords_gt, has_doc, training, sample_weights=None, score_weights=None):
+    def _compute_loss(self, images, coords_gt, has_doc, training, sample_weights=None, score_weights=None, teacher=None):
         """Compute total loss and its components.
 
         Args:
@@ -1296,8 +1303,18 @@ class Trainer:
             score_weights: Optional per-sample weights [B] of the presence loss alone (train_fast.py
                 --presence_mining): they replace sample_weights there, whatever hard_weight_on_score says
 
+            teacher: Optional float32 logits of a teacher for the same images ({"simcc_x", "simcc_y", "score_logit"}, any
+                number of bins; train_fast.py --distill_from). They are constants here: nothing flows back to them.
+
         Returns total loss, predicted coords, SimCC, coord and presence losses, presence logit, and with aux_mask the
-        loss of the document mask (None without), which the total includes times AUX_MASK_WEIGHT.
+        loss of the document mask (None without), which the total includes times AUX_MASK_WEIGHT. The SimCC and presence
+        values returned are the supervised ones. With a teacher an eighth value follows: the distilled SimCC and
+        presence terms [2], normalized as the supervised ones (same hard-sample weights), 0 for a term whose weight is 0;
+        the total then takes (1 - W) * supervised + W * distilled for each, W = distill_simcc and distill_score:
+          SimCC, documents only: cross entropy between the teacher's softmax (temperature 1, moved to the student's bins
+            by losses.redistribute_bins) and the student's, per corner and axis, averaged as the supervised one;
+          presence, every sample: distill_tau**2 times the binary cross entropy between sigmoid(teacher / distill_tau) and
+            sigmoid(student / distill_tau).
         """
         outputs = self.model(images, training=training)
 
@@ -1325,6 +1342,12 @@ class Trainer:
         ce_x = -tf.reduce_sum(target_x * log_pred_x, axis=-1)
         ce_y = -tf.reduce_sum(target_y * log_pred_y, axis=-1)
         ce = tf.reduce_mean(ce_x + ce_y, axis=-1)  # [B]
+        ce_kd = None
+        if teacher is not None and self.distill_simcc > 0:
+            bins = simcc_x.shape[-1]
+            kd_x = redistribute_bins(tf.nn.softmax(tf.stop_gradient(teacher["simcc_x"]), axis=-1), bins)
+            kd_y = redistribute_bins(tf.nn.softmax(tf.stop_gradient(teacher["simcc_y"]), axis=-1), bins)
+            ce_kd = tf.reduce_mean(-tf.reduce_sum(kd_x * log_pred_x, axis=-1) - tf.reduce_sum(kd_y * log_pred_y, axis=-1), axis=-1)  # [B]
 
         # Coord loss per sample
         loss_per_coord = tf.abs(coords_pred - coords_gt)
@@ -1344,6 +1367,9 @@ class Trainer:
         else:
             loss_simcc = tf.reduce_sum(ce * has_doc) / n_pos
             loss_coord = tf.reduce_sum(loss_per_sample * has_doc) / n_pos
+        kd_simcc = None
+        if ce_kd is not None:                 # the distilled term weighs the samples as the supervised one does
+            kd_simcc = tf.reduce_sum(ce_kd * has_doc * (1.0 if sample_weights is None else sample_weights)) / n_pos
 
         # Score loss. By default the hard samples do not weigh more here: they push the shared layers towards
         # the corners only. With hard_weight_on_score they weigh the same on both, normalized like the corner
@@ -1355,12 +1381,23 @@ class Trainer:
         )
         if score_weights is None and self.hard_weight_on_score:
             score_weights = sample_weights
+        kd_score = None
+        if teacher is not None and self.distill_score > 0:
+            t = self.distill_tau
+            per_sample = t * t * tf.nn.sigmoid_cross_entropy_with_logits(
+                labels=tf.sigmoid(tf.stop_gradient(teacher["score_logit"]) / t), logits=score_logit / t)[:, 0]      # [B]
+            if score_weights is not None:
+                kd_score = tf.reduce_sum(per_sample * score_weights) / tf.cast(tf.shape(per_sample)[0], tf.float32)
+            else:
+                kd_score = tf.reduce_mean(per_sample)
         if score_weights is not None:
             loss_score = tf.reduce_sum(loss_score[:, 0] * score_weights) / tf.cast(tf.shape(loss_score)[0], tf.float32)
         else:
             loss_score = tf.reduce_mean(loss_score)
 
-        total_loss = self.w_simcc * loss_simcc + self.w_coord * loss_coord + self.w_score * loss_score
+        mixed_simcc = loss_simcc if kd_simcc is None else (1.0 - self.distill_simcc) * loss_simcc + self.distill_simcc * kd_simcc
+        mixed_score = loss_score if kd_score is None else (1.0 - self.distill_score) * loss_score + self.distill_score * kd_score
+        total_loss = self.w_simcc * mixed_simcc + self.w_coord * loss_coord + self.w_score * mixed_score
 
         # --aux_mask: mean over the samples, without the weights of the hard samples
         loss_mask = None
@@ -1368,6 +1405,9 @@ class Trainer:
             loss_mask = tf.reduce_mean(aux_mask_loss(outputs["mask_logit"], coords_gt, has_doc))
             total_loss = total_loss + AUX_MASK_WEIGHT * loss_mask
 
+        if teacher is not None:
+            distilled = tf.stack([0.0 if kd_simcc is None else kd_simcc, 0.0 if kd_score is None else kd_score])
+            return total_loss, coords_pred, loss_simcc, loss_coord, loss_score, score_logit, loss_mask, distilled
         return total_loss, coords_pred, loss_simcc, loss_coord, loss_score, score_logit, loss_mask
 
     def _batch_metrics(self, coords_pred, coords_gt, has_doc):

@@ -163,7 +163,8 @@ def recipe_command(env, *extra):
     os.chmod(fake, 0o755)
     out = os.path.join(tmp, "args.txt")
     env = {**{k: v for k, v in os.environ.items() if not k.startswith("FIX_") and k not in ("SMALL_DOC_REPEAT", "PRESENCE_MINING", "AUX_MASK", "SCORE_POOL", "SCORE_DEPTH", "MODEL",
-                                                                                          "LR_DROPS", "TRAIN_LIST", "VAL_LIST", "EXTRA_DATA")},
+                                                                                          "LR_DROPS", "TRAIN_LIST", "VAL_LIST", "EXTRA_DATA",
+                                                                                          "AUGMENT_SIZE", "DISTILL_FROM", "DISTILL_SIMCC", "DISTILL_SCORE")},
            "SPLITS": "original", **env, "PATH": f"{tmp}:{os.environ['PATH']}", "ARGS_OUT": out}
     subprocess.run(["bash", os.path.join(HERE, "train_recipe.sh"), os.path.join(tmp, "ds"), os.path.join(tmp, "out"),
                     "name", *extra], env=env, check=True, capture_output=True)

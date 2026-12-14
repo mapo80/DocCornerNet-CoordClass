@@ -3,12 +3,14 @@ Loss functions for DocCornerNetV3 (TensorFlow/Keras).
 
 Contains:
 - gaussian_1d_targets: Generate 1D Gaussian target distributions
+- bin_redistribution, redistribute_bins: a distribution moved from one bin count to another (distillation)
 - SimCCLoss: Cross-entropy/KL loss for SimCC marginals
 - CoordLoss: Direct coordinate supervision (L1/SmoothL1)
 - ScoreLoss: BCE for document presence classification
 - DocCornerNetV3Trainer: Custom training loop with proper loss masking
 """
 
+import numpy as np
 import tensorflow as tf
 from tensorflow import keras
 
@@ -89,6 +91,34 @@ def edge_exact_targets(coords_01, bins=224, sigma_px=2.0, iterations=32):
         low = tf.where(below, middle, low)
         high = tf.where(below, high, middle)
     return target(0.5 * (low + high))
+
+
+def bin_redistribution(n_from, n_to):
+    """
+    The matrix [n_from, n_to] (float64) that moves a distribution over n_from bins to n_to bins without
+    interpolating logits: the probability of bin i goes to the two bins around u = i * (n_to - 1) / (n_from - 1),
+    floor(u) and the next, with the linear weights 1 - (u - floor(u)) and u - floor(u). Bin i sits at i / (n_from - 1)
+    in the unit frame, the bin u of the new count at the same place: every row sums to 1, so the total mass is kept,
+    and the expected coordinate (sum of p_i * i / (bins - 1), the soft-argmax decoding) is kept exactly. With
+    n_from == n_to it is the identity. Used by the distillation of train_fast.py (--distill_simcc).
+    """
+    if n_from < 2 or n_to < 2:
+        raise ValueError(f"bin counts must be at least 2, got {n_from} -> {n_to}")
+    i = np.arange(n_from)
+    lo, rest = np.divmod(i * (n_to - 1), n_from - 1)         # u = lo + rest / (n_from - 1), exact
+    high = rest / (n_from - 1)
+    matrix = np.zeros((n_from, n_to))
+    matrix[i, lo] += 1.0 - high
+    matrix[i, np.minimum(lo + 1, n_to - 1)] += high
+    return matrix
+
+
+def redistribute_bins(probs, n_to):
+    """probs [..., n_from] over bins -> [..., n_to] (bin_redistribution); the same tensor when the counts are equal."""
+    n_from = probs.shape[-1]
+    if n_from == n_to:
+        return probs
+    return tf.tensordot(probs, tf.constant(bin_redistribution(n_from, n_to), probs.dtype), axes=1)
 
 
 class SimCCLoss(keras.layers.Layer):

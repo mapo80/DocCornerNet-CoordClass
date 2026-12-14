@@ -28,6 +28,15 @@
 #   LR_DROPS=37,44,51,58,65 (temporary, for experiments): --lr_schedule drops --lr_drops <epochs> instead of
 #   --lr_schedule plateau: the LR times --lr_factor after each of those epochs (from 1, as the log), whatever the
 #   validation does, so that two runs share the sequence of LR; unset: the recipe as it was.
+#   AUGMENT_SIZE=S: --augment_size, the images cached and augmented at S px (a whole number above [img_size]) and the
+#   model's input the augmented image reduced to [img_size] with an antialiased bilinear resize; validation images the
+#   same way; its own cache (S in the folder names). It is the "same reduction, no teacher" reference of a distillation.
+#   DISTILL_FROM=<run folder>: --distill_from, a teacher (config.json and final_model.weights.h5 of its run) whose input
+#   is AUGMENT_SIZE px, which it needs: frozen, run in the same step on the same augmented image, outside the gradient, not
+#   saved with the model. DISTILL_SIMCC=W (--distill_simcc, default 0.25) and DISTILL_SCORE=W (--distill_score, default 0.30),
+#   from 0 to 1, weigh the teacher in the SimCC loss and in the presence loss: (1 - W) * supervised + W * the teacher's;
+#   0 turns that term off (not both); they need DISTILL_FROM. The temperature of the presence term (--distill_score_tau,
+#   default 2) goes after the recipe as an argument. Unset: the recipe as it was.
 #   SEED (default 0), CACHE_DIR (default <output_dir>/cache).
 #   The remaining arguments go to train_fast.py and win over the recipe.
 #
@@ -128,6 +137,26 @@ case $SPLITS in
        DATA_ARGS=(--train_list "$TRAIN_LIST" --val_list "$VAL_LIST"
                   --extra_data "$EXTRA_DATA") ;;
 esac
+KD_ARGS=()
+if [ -n "${AUGMENT_SIZE+set}" ]; then
+    [[ $AUGMENT_SIZE =~ ^[1-9][0-9]*$ ]] && [ "$AUGMENT_SIZE" -gt "$SIZE" ] \
+        || { echo "AUGMENT_SIZE must be a whole number above the image size ($SIZE)"; exit 1; }
+    KD_ARGS+=(--augment_size "$AUGMENT_SIZE")
+fi
+if [ -n "${DISTILL_FROM+set}" ]; then
+    [ -n "${AUGMENT_SIZE:-}" ] || { echo "DISTILL_FROM needs AUGMENT_SIZE: the input size of the teacher"; exit 1; }
+    [ -d "$DISTILL_FROM" ] || { echo "no folder $DISTILL_FROM (DISTILL_FROM)"; exit 1; }
+    KD_ARGS+=(--distill_from "$DISTILL_FROM")
+fi
+weight() {      # $1 variable of a weight of the distillation, $2 its option
+    [ -n "${!1+set}" ] || return 0
+    [ -n "${DISTILL_FROM:-}" ] || { echo "$1 needs DISTILL_FROM"; exit 1; }
+    [[ ${!1} =~ ^(0|1|0\.[0-9]+|1\.0+)$ ]] || { echo "$1 must be a number from 0 to 1"; exit 1; }
+    KD_ARGS+=("$2" "${!1}")
+}
+weight DISTILL_SIMCC --distill_simcc
+weight DISTILL_SCORE --distill_score
+[ "${DISTILL_SIMCC-x}${DISTILL_SCORE-x}" != "00" ] || { echo "DISTILL_SIMCC=0 with DISTILL_SCORE=0: nothing to distill"; exit 1; }
 LR_ARGS=(--lr_schedule plateau)
 [ -z "${LR_DROPS:-}" ] || LR_ARGS=(--lr_schedule drops --lr_drops "$LR_DROPS")
 
@@ -145,4 +174,4 @@ python -u "$HERE/train_fast.py" \
     --augment --rotation_range 10.0 --perspective_intensity 0.03 --mixup_alpha 0.0 --ema_decay 0.999 \
     --hard_mining --hard_mining_score --hard_mining_weight 2.5 --hard_mining_threshold 12.0 \
     --hard_mining_top_k 0.0 --hard_mining_start 0.15 \
-    ${FIX_ARGS[@]+"${FIX_ARGS[@]}"} "$@" 2>&1 | tee "$OUT/$NAME.log"
+    ${FIX_ARGS[@]+"${FIX_ARGS[@]}"} ${KD_ARGS[@]+"${KD_ARGS[@]}"} "$@" 2>&1 | tee "$OUT/$NAME.log"

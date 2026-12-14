@@ -46,6 +46,17 @@ exports are those without it (train_recipe.sh: AUX_MASK; test_aux_mask.py), unle
 output reads the max of the mask: then they keep the branch (not the map as an output) and each epoch logs w_m, the
 weight of that max (training and EMA value; history.json: w_m, w_m_ema).
 
+--augment_size S: the images are cached and augmented once at S px (S > --img_size), and the student's input is the augmented
+image reduced to --img_size with an antialiased bilinear resize (reduce_images: Pillow's BILINEAR, the filter of the
+application's own resize); the labels, normalized, do not change, and what is in student pixels (hard-mining threshold,
+sigma, errors) stays in --img_size pixels. Validation images the same way: cached at S, reduced like the training ones, so
+the losses and metrics of the run are those of the model on its own input. --distill_from <run>: a teacher whose input is
+S px (its config.json and final_model.weights.h5) runs frozen, inside the same step, on the same augmented S-px image; the
+SimCC loss and the presence loss take W * (distillation of the teacher) + (1 - W) * (supervised), see
+train_ultra.Trainer._compute_loss (--distill_simcc, --distill_score, --distill_score_tau; train_recipe.sh: AUGMENT_SIZE,
+DISTILL_FROM, DISTILL_SIMCC, DISTILL_SCORE; test_distill.py). The teacher is built after the student (same seed, same
+initial weights), is not in the student's weights, EMA, checkpoints or exports; config.json records it under run.teacher.
+
 Extra options: --log_every, --cache_dir, --seed, --train_list, --val_list, --extra_data, --lr_drops (with --lr_schedule
 drops, temporary: the LR reduced after fixed epochs, not from the validation), and two whose best value depends on the GPU
 (bench_speed.sh measures them; the result is the same, test_train_speed.py):
@@ -58,6 +69,7 @@ drops, temporary: the LR reduced after fixed epochs, not from the validation), a
     python train_fast.py --hf_dataset /workspace/DocCornerDataset_v2 --output_dir /workspace/checkpoints/x ...
 """
 
+import functools
 import gc
 import hashlib
 import json
@@ -283,13 +295,15 @@ def load_split(args, role, split, resize="linear", names=None):
     resize: "linear" (bilinear), "nearest" (as the old application: train_ultra.nearest_resize) or "app" (as the
     application now: train_ultra.app_resize, --fix_resize). Each has its own cache folder.
     """
-    def decode():
+    size = getattr(args, "augment_size", 0) or args.img_size                # the images are decoded, cached and augmented at this size
+
+    def decode(images_out=None):
         if args.hf_dataset:
             source = split if names is None else list_folders(args.hf_dataset, args.extra_data)
-            return load_hf_dataset_to_numpy(args.hf_dataset, source, args.img_size, args.num_workers, resize, names)
+            return load_hf_dataset_to_numpy(args.hf_dataset, source, size, args.num_workers, resize, names, images_out=images_out)
         if resize != "linear" or names is not None:
             raise ValueError(f"resize={resize!r} and lists of file names need --hf_dataset")
-        return load_dataset_fast(args.data_root, split, args.img_size, args.num_workers)
+        return load_dataset_fast(args.data_root, split, size, args.num_workers)
 
     if not args.cache_dir:
         return decode()
@@ -297,8 +311,8 @@ def load_split(args, role, split, resize="linear", names=None):
     variant = "" if resize == "linear" else f"_{resize}"
     label, listed = (split, "") if names is None else (f"{role}_list", names_digest(sorted(names)))
     extra = "" if not args.extra_data else f"|{Path(args.extra_data).resolve()}|{_fingerprint(Path(args.extra_data))}"
-    key = hashlib.sha1(f"{root.resolve()}|{label}|{args.img_size}|{_fingerprint(root)}|{listed}{extra}".encode()).hexdigest()[:16]
-    folder = Path(args.cache_dir) / f"{label}_{args.img_size}{variant}_{key}"
+    key = hashlib.sha1(f"{root.resolve()}|{label}|{size}|{_fingerprint(root)}|{listed}{extra}".encode()).hexdigest()[:16]
+    folder = Path(args.cache_dir) / f"{label}_{size}{variant}_{key}"
     parts = ("images", "coords", "has_doc")
     if (folder / "done").exists():
         start = time.time()
@@ -307,13 +321,28 @@ def load_split(args, role, split, resize="linear", names=None):
         loaded = (folder / "names.txt").read_text().splitlines()
         print(f"Loaded {label} from cache {folder} in {time.time() - start:.1f}s ({len(arrays[0])} images)", flush=True)
         return (*arrays, loaded)
-    *arrays, loaded = decode()
     folder.mkdir(parents=True, exist_ok=True)
+    mapped = []
+
+    def allocate(shape):
+        """The decoder's image array is the cache file itself: the images are written as they are decoded, not held and copied."""
+        mapped.append(np.lib.format.open_memmap(folder / "images.npy", mode="w+", dtype=np.uint8, shape=shape))
+        return mapped[0]
+
+    *arrays, loaded = decode(allocate)
+    if mapped:                                                      # the images are in the file already
+        assert arrays[0] is mapped[0], "the decoder did not return the array it was given"
+        mapped[0].flush()
+        mapped.clear()
+        arrays[0] = None
     for n, a in zip(parts, arrays):
-        np.save(folder / f"{n}.npy", a)
+        if a is not None:
+            np.save(folder / f"{n}.npy", a)
     (folder / "names.txt").write_text("\n".join(loaded) + "\n")
     (folder / "done").touch()
     print(f"Cached {label} in {folder}", flush=True)
+    if arrays[0] is None:                                           # read back as a later run reads it: mapped, not held
+        arrays[0] = np.load(folder / "images.npy", mmap_mode="r")
     return (*arrays, loaded)
 
 
@@ -474,6 +503,31 @@ def normalize01(images01):
     return (images01 - IMAGENET_MEAN_TF) / IMAGENET_STD_TF
 
 
+@functools.lru_cache(maxsize=None)
+def reduction_matrix(n_in, n_out):
+    """
+    [n_out, n_in] float32: row i weighs the input pixels around the centre of output pixel i with a triangle as wide as the
+    reduction factor (n_in / n_out), normalized to sum 1: Pillow's BILINEAR when it reduces, the resize the application
+    makes of its frame (train_ultra.app_resize). The pixel centres sit at (i + 0.5) in both grids.
+    """
+    scale = n_in / n_out
+    centres = (np.arange(n_out) + 0.5) * scale
+    weights = np.maximum(0.0, 1.0 - np.abs(np.arange(n_in)[None, :] + 0.5 - centres[:, None]) / scale)
+    return (weights / weights.sum(1, keepdims=True)).astype(np.float32)
+
+
+def reduce_images(images, size):
+    """
+    [B, S, S, 3] float images -> [B, size, size, 3], antialiased bilinear (--augment_size). Two products with constant
+    matrices (rows, then columns): no resize operation, so it compiles under XLA (tf.image.resize with antialias has no XLA
+    kernel). Linear with weights that sum to 1 per output pixel, so it commutes with the ImageNet normalization (an affine
+    map per channel): reducing the normalized image is normalizing the reduced one.
+    """
+    rows = tf.constant(reduction_matrix(images.shape[1], size))
+    columns = tf.constant(reduction_matrix(images.shape[2], size))
+    return tf.einsum("pw,bowc->bopc", columns, tf.einsum("oh,bhwc->bowc", rows, images))
+
+
 def batch_metrics(coords_pred, coords_gt, has_doc, img_size):
     """
     Mean box IoU and mean corner error (px) over the samples with a document: Trainer._batch_metrics.
@@ -512,10 +566,12 @@ class FastLoop:
     weight tensor). The warp of the augmentation has no XLA kernel: that is why `_prepare` stays outside.
     """
 
-    N_SUMS = 7      # loss, simcc, coord, score, iou, corner error, number of steps; with --aux_mask the mask loss after them
+    N_SUMS = 7      # loss, simcc, coord, score, iou, corner error, number of steps; with --aux_mask the mask loss after them,
+                    # with a teacher its two distilled terms (simcc, presence) after those
 
-    def __init__(self, model, optimizer, trainer, args, n_train, mixed_precision):
+    def __init__(self, model, optimizer, trainer, args, n_train, mixed_precision, teacher=None):
         self.model, self.optimizer, self.trainer, self.args = model, optimizer, trainer, args
+        self.teacher = teacher          # --distill_from: a frozen model, called inside the step, never part of model, EMA or optimizer
         self.mixed_precision = mixed_precision
         self.accumulation = args.accumulation_steps
         self.per_call = min(getattr(args, "batches_per_call", 0) or self.accumulation, self.accumulation)
@@ -524,7 +580,7 @@ class FastLoop:
         self.hard_top_k = float(args.hard_mining_top_k)
 
         self.aux_mask = bool(args.aux_mask)
-        self.sums = tf.Variable(tf.zeros([self.N_SUMS + (1 if self.aux_mask else 0)]), trainable=False)
+        self.sums = tf.Variable(tf.zeros([self.N_SUMS + (1 if self.aux_mask else 0) + (2 if teacher is not None else 0)]), trainable=False)
         self.ema = self.backup = None
         if args.ema_decay > 0:
             self.ema = [tf.Variable(tf.convert_to_tensor(w), trainable=False) for w in model.trainable_weights]
@@ -676,7 +732,11 @@ class FastLoop:
 
     # ---------------------------------------------------------------- steps
     def _prepare(self, images_u8, coords, has_doc):
-        """The input of one batch: normalization, augmentation, mixup."""
+        """
+        The input of one batch: normalization, augmentation, mixup. With --augment_size the images are S px and the
+        augmentation runs on them; the student's input is then their reduction to --img_size (reduce_images), and with
+        --distill_from the augmented S-px image itself is returned as a fourth value, the teacher's input.
+        """
         args = self.args
         before = args.augment and getattr(args, "fix_photometry", False)      # --fix_photometry
         if before:
@@ -693,7 +753,17 @@ class FastLoop:
             )
         if args.mixup_alpha > 0:
             images, coords, has_doc = self.trainer.apply_mixup(images, coords, has_doc)
+        full = images
+        if getattr(args, "augment_size", 0):
+            images = reduce_images(images, args.img_size)
+        if getattr(args, "distill_from", None):
+            return images, coords, has_doc, full
         return images, coords, has_doc
+
+    def _teacher_outputs(self, images):
+        """The teacher's logits for a batch at its own size, float32, outside the gradient (inference mode, frozen)."""
+        outputs = self.teacher(images, training=False)
+        return {k: tf.stop_gradient(tf.cast(outputs[k], tf.float32)) for k in ("simcc_x", "simcc_y", "score_logit")}
 
     def _train_window(self, idx, images_u8, coords, has_doc, apply=True, full=None):
         """
@@ -709,11 +779,17 @@ class FastLoop:
         if full is None:
             full = n_batches == self.accumulation
         batches = [self._prepare(images_u8[j], coords[j], has_doc[j]) for j in range(n_batches)]
-        images, coords, has_doc = (tuple(part) for part in zip(*batches))
-        self.train_core(idx, images, coords, has_doc, apply=apply, full=full)
+        parts = [tuple(part) for part in zip(*batches)]
+        images, coords, has_doc = parts[:3]
+        teacher = {"teacher_images": parts[3]} if len(parts) > 3 else {}
+        self.train_core(idx, images, coords, has_doc, apply=apply, full=full, **teacher)
 
-    def _train_core(self, idx, images, coords, has_doc, apply, full):
-        """Forward, loss and gradients of each prepared batch, then gradient sum, optimizer, EMA, running sums."""
+    def _train_core(self, idx, images, coords, has_doc, apply, full, teacher_images=None):
+        """
+        Forward, loss and gradients of each prepared batch, then gradient sum, optimizer, EMA, running sums. With a teacher
+        (--distill_from) its forward on teacher_images (the augmented S-px images) is part of this graph, so --jit compiles it
+        with the student's step; it is made before the tape, so no gradient reaches it.
+        """
         trainer, args = self.trainer, self.args
         n_batches = len(images)
         variables = self.model.trainable_variables
@@ -730,9 +806,10 @@ class FastLoop:
         for j in range(n_batches):
             weights = self.hard_weights(idx[j]) if args.hard_mining else None
             score_weights = self.presence_weights(idx[j]) if self.presence_mining else None
+            teacher = {} if teacher_images is None else {"teacher": self._teacher_outputs(teacher_images[j])}
             with tf.GradientTape() as tape:
-                total, coords_pred, loss_simcc, loss_coord, loss_score, score_logit, loss_mask = trainer._compute_loss(
-                    images[j], coords[j], has_doc[j], training=True, sample_weights=weights, score_weights=score_weights)
+                total, coords_pred, loss_simcc, loss_coord, loss_score, score_logit, loss_mask, *distilled = trainer._compute_loss(
+                    images[j], coords[j], has_doc[j], training=True, sample_weights=weights, score_weights=score_weights, **teacher)
                 scaled = total
                 if self.mixed_precision and hasattr(self.optimizer, "scale_loss"):
                     scaled = self.optimizer.scale_loss(total)
@@ -746,7 +823,7 @@ class FastLoop:
                 self.hard_update(idx[j], trainer.compute_per_sample_max_corner_error(coords_pred, coords[j], has_doc[j]), presence)
             iou, corner_err = batch_metrics(coords_pred, coords[j], has_doc[j], args.img_size)
             sums.append(tf.stack([total, loss_simcc, loss_coord, loss_score, iou, corner_err, 1.0]
-                                 + ([loss_mask] if self.aux_mask else [])))
+                                 + ([loss_mask] if self.aux_mask else []) + (tf.unstack(distilled[0]) if distilled else [])))
 
         if self.grad_sum is not None:
             for acc, g in zip(self.grad_sum, summed):
@@ -767,13 +844,15 @@ class FastLoop:
         self.sums.assign_add(tf.add_n(sums))
 
     def _val_step(self, images_u8, coords, has_doc):
-        coords_pred, score_logit, total, loss_simcc, loss_coord, loss_score = self.trainer.val_step(
-            normalize(images_u8), coords, has_doc)
+        images = normalize(images_u8)
+        if getattr(self.args, "augment_size", 0):                         # validation images are cached at S px too
+            images = reduce_images(images, self.args.img_size)
+        coords_pred, score_logit, total, loss_simcc, loss_coord, loss_score = self.trainer.val_step(images, coords, has_doc)
         return coords_pred, tf.sigmoid(score_logit), tf.stack([total, loss_simcc, loss_coord, loss_score])
 
     def train_epoch(self, dataset, steps, desc="  Train"):
         """One pass over the training batches. Returns the six epoch averages (with --aux_mask a seventh, the mask
-        loss) and the images per second."""
+        loss; with a teacher the distilled SimCC and presence terms last) and the images per second."""
         self.sums.assign(tf.zeros_like(self.sums))
         batch_size = self.args.batch_size
         every = max(1, self.args.log_every // self.per_call)
@@ -913,6 +992,59 @@ def build_model(args):
     )
 
 
+TEACHER_WEIGHTS = "final_model.weights.h5"       # the averaged weights of the last epoch of the teacher's run
+
+
+def file_sha256(path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def check_teacher(run_dir, augment_size):
+    """
+    The checks on the teacher's run folder (--distill_from) that need no model: the folder holds config.json and
+    final_model.weights.h5 (not best_model: the weights the last epoch averaged), and the teacher's input size is
+    --augment_size (it looks at the very image the student's input is reduced from). ValueError otherwise.
+    """
+    folder = Path(run_dir)
+    if not folder.is_dir():
+        raise ValueError(f"--distill_from: {folder} is not a folder")
+    if not (folder / "config.json").is_file():
+        raise ValueError(f"--distill_from: no config.json in {folder} (a run folder of train_fast.py)")
+    if not (folder / TEACHER_WEIGHTS).is_file():
+        raise ValueError(f"--distill_from: no {TEACHER_WEIGHTS} in {folder} (the weights of the last epoch; best_model.weights.h5 is not used)")
+    config = json.loads((folder / "config.json").read_text())
+    if config.get("img_size") != augment_size:
+        raise ValueError(f"--distill_from: the teacher's input is {config.get('img_size')} px ({folder}/config.json) and --augment_size is "
+                         f"{augment_size}: the teacher sees the augmented image at --augment_size, they must be equal")
+
+
+def load_teacher(run_dir):
+    """
+    The teacher of a run folder: the model its config.json describes (the architecture options, as the parser names them; a
+    key a config of before does not have takes the parser's default), loaded with final_model.weights.h5, frozen
+    (trainable = False: no variable to differentiate; the step calls it with training=False). Returns it with its record
+    for config.json: folder, weights file, sha256 of that file, parameter count, input size and bins. Build it after the
+    student: building a model draws from the seed's generators.
+    """
+    folder = Path(run_dir)
+    config = json.loads((folder / "config.json").read_text())
+    args = build_fast_parser().parse_args([])
+    for key in vars(args):
+        if key in config:
+            setattr(args, key, config[key])
+    args.backbone_weights = None                                  # the weights come from the file
+    model = build_model(args)
+    model.load_weights(str(folder / TEACHER_WEIGHTS))
+    model.trainable = False
+    record = {"run": str(folder.resolve()), "weights": TEACHER_WEIGHTS, "weights_sha256": file_sha256(folder / TEACHER_WEIGHTS),
+              "parameters": model.count_params(), "img_size": args.img_size, "num_bins": args.num_bins}
+    return model, record
+
+
 def build_fast_parser():
     """The options of train_ultra.py and those of this script."""
     parser = build_parser()
@@ -984,6 +1116,24 @@ def build_fast_parser():
                              "the corner error. Otherwise it weighs the samples hard for the corners (an empty scene taken "
                              "for a document is never hard). The corner losses keep the samples hard for the corners. Needs "
                              "--hard_mining and --hard_mining_score." + temporary)
+    parser.add_argument("--augment_size", type=int, default=0,
+                        help="S (above --img_size; 0 = off): the images are decoded, cached and augmented at S px, and the "
+                             "student's input is the augmented image reduced to --img_size (antialiased bilinear, as the "
+                             "application resizes). Labels are normalized and do not change; the hard-mining threshold, sigma and "
+                             "the errors stay in --img_size pixels. Validation images the same way. Cache folders of their own")
+    parser.add_argument("--distill_from", type=str, default=None,
+                        help="Run folder of a teacher (config.json, final_model.weights.h5) whose input size is --augment_size: "
+                             "frozen, run in the same step on the same augmented image, outside the gradient. The SimCC loss "
+                             "(documents) takes --distill_simcc of the teacher's distribution and the presence loss (every "
+                             "sample) --distill_score of its sigmoid at --distill_score_tau. Not saved with the student")
+    parser.add_argument("--distill_simcc", type=float, default=0.25,
+                        help="W of the SimCC loss: (1 - W) * supervised + W * cross entropy with the teacher's distribution "
+                             "(its softmax, before the GAU, moved to --num_bins bins). 0 turns the term off")
+    parser.add_argument("--distill_score", type=float, default=0.30,
+                        help="W of the presence loss: (1 - W) * supervised + W * binary distillation (T^2 times the cross entropy "
+                             "of sigmoid(logit / T) against the teacher's). 0 turns the term off")
+    parser.add_argument("--distill_score_tau", type=float, default=2.0,
+                        help="T, the temperature of the presence distillation")
     schedule = parser._option_string_actions["--lr_schedule"]       # an option of train_ultra.py: one more value here
     schedule.choices = [*schedule.choices, "drops"]
     schedule.help += "; 'drops': reduced at the epochs of --lr_drops"
@@ -1034,6 +1184,28 @@ def main():
         parser.error("--score_pool avg_mask reads the document mask: it needs --aux_mask")
     if args.score_depth > 1 and not (args.score_from == "c4" and args.score_ch > 0):
         parser.error("--score_depth 2 deepens the block of the presence output: it needs --score_from c4 and --score_ch > 0")
+    if args.augment_size < 0 or 0 < args.augment_size <= args.img_size:
+        parser.error(f"--augment_size {args.augment_size}: 0 (off) or a size above --img_size {args.img_size} (images are reduced to it)")
+    if args.distill_from:
+        if not args.augment_size:
+            parser.error("--distill_from needs --augment_size: the teacher's input size (its images are cached and augmented at that size)")
+        if args.mixup_alpha > 0:
+            parser.error("--distill_from with --mixup_alpha: a mixed image has two documents, the teacher's answer on it is not a label")
+        for name in ("distill_simcc", "distill_score"):
+            if not 0.0 <= getattr(args, name) <= 1.0:
+                parser.error(f"--{name} {getattr(args, name)}: a weight between 0 (term off) and 1")
+        if args.distill_score_tau <= 0:
+            parser.error(f"--distill_score_tau {args.distill_score_tau}: a temperature above 0")
+        if args.distill_simcc == 0 and args.distill_score == 0:
+            parser.error("--distill_simcc 0 with --distill_score 0: both terms off, nothing to distill (leave out --distill_from)")
+        try:
+            check_teacher(args.distill_from, args.augment_size)
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        changed = [f"--{n}" for n in ("distill_simcc", "distill_score", "distill_score_tau") if getattr(args, n) != parser.get_default(n)]
+        if changed:
+            parser.error(f"{' '.join(changed)} without --distill_from: they are the weights of the distillation of a teacher")
     if args.fix_edge_target and args.label_smoothing > 0:
         parser.error("--fix_edge_target makes the expected bin equal to the label; the uniform part of --label_smoothing would move it again")
     if (args.lr_schedule == "drops") != (args.lr_drops is not None):
@@ -1137,7 +1309,15 @@ def main():
     trainer.hard_weight_on_score = args.hard_mining_score
     trainer.fix_edge_target = args.fix_edge_target
     trainer.aux_mask = args.aux_mask
-    loop = FastLoop(model, optimizer, trainer, args, n_train, mixed_precision)
+    teacher = None
+    if args.distill_from:                       # after the student and its optimizer: the student's initial weights are the seed's
+        teacher, run["teacher"] = load_teacher(args.distill_from)
+        write_config(output_dir, config)
+        trainer.distill_simcc, trainer.distill_score, trainer.distill_tau = args.distill_simcc, args.distill_score, args.distill_score_tau
+        print(f"Teacher: {run['teacher']['run']} ({run['teacher']['parameters']:,} weights, {args.augment_size} px, {run['teacher']['num_bins']} bins, "
+              f"sha256 of {TEACHER_WEIGHTS} {run['teacher']['weights_sha256'][:12]}), frozen; distillation weights: simcc {args.distill_simcc}, "
+              f"presence {args.distill_score} at T={args.distill_score_tau}", flush=True)
+    loop = FastLoop(model, optimizer, trainer, args, n_train, mixed_precision, teacher=teacher)
 
     hard_start_epoch = int(args.epochs * args.hard_mining_start)
     hard_path = output_dir / "hard_samples.npz"
@@ -1165,6 +1345,9 @@ def main():
                          "presence_mining", "aux_mask") if getattr(args, k)]
     print(f"gradino-1 options: {' '.join('--' + k for k in fixes) or 'none'}; use_gau={args.use_gau}; "
           f"small_doc_repeat={args.small_doc_repeat}", flush=True)
+    if args.augment_size:
+        print(f"--augment_size {args.augment_size}: images cached and augmented at {args.augment_size} px, the student's input reduced "
+              f"to {args.img_size} px (validation images too)", flush=True)
     print("The first steps of epoch 1 include the graph compilation.", flush=True)
     print("=" * 80, flush=True)
 
@@ -1200,8 +1383,10 @@ def main():
         print(f"Epoch {epoch + 1:3d}/{args.epochs} | LR={current_lr:.1e} | {epoch_time:.1f}s "
               f"(train {train_time:.1f}s at {train_rate:.0f} img/s, val {epoch_time - train_time:.1f}s)", flush=True)
         mask = f" mask={train_avg[6]:.4f}" if args.aux_mask else ""
+        distilled = train_avg[6 + int(args.aux_mask):]
+        distill = f"  distill: simcc={distilled[0]:.4f} score={distilled[1]:.4f}" if distilled else ""
         print(f"    Train: loss={train_avg[0]:.4f} (simcc={train_avg[1]:.4f} coord={train_avg[2]:.4f} score={train_avg[3]:.4f}{mask})"
-              f"  err={train_avg[5]:.1f}px  IoU={train_avg[4]:.3f}", flush=True)
+              f"  err={train_avg[5]:.1f}px  IoU={train_avg[4]:.3f}{distill}", flush=True)
         print(f"    Val:   loss={val_losses[0]:.4f} (simcc={val_losses[1]:.4f} coord={val_losses[2]:.4f} score={val_losses[3]:.4f})", flush=True)
         print(f"           err_mean={val_metrics['corner_error_px']:.1f}px  err_p95={val_metrics['corner_error_p95_px']:.1f}px  "
               f"err_max={val_metrics['corner_error_max_px']:.1f}px  err_worst={val_metrics['corner_error_worst_px']:.1f}px", flush=True)
@@ -1217,7 +1402,8 @@ def main():
         if w_m is not None:
             print(f"           w_m={w_m[0]:.6f} (EMA {w_m[1]:.6f}): score_mask_gain, the weight of the max of the mask", flush=True)
 
-        history["train"].append(dict(zip(["loss", "loss_simcc", "loss_coord", "loss_score", "iou", "corner_err_px", "loss_mask"], train_avg)))
+        history["train"].append(dict(zip(["loss", "loss_simcc", "loss_coord", "loss_score", "iou", "corner_err_px", "loss_mask"][:6 + int(args.aux_mask)]
+                                         + (["loss_distill_simcc", "loss_distill_score"] if teacher is not None else []), train_avg)))
         if presence is not None:
             history["train"][-1].update(zip(["presence_hard", "presence_hard_documents", "presence_hard_empty"], presence))
         if w_m is not None:
