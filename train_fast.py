@@ -908,7 +908,8 @@ def build_model(args):
         backbone=args.backbone, alpha=args.alpha, backbone_weights=_normalize_backbone_weights(args.backbone_weights),
         fpn_ch=args.fpn_ch, simcc_ch=args.simcc_ch, img_size=args.img_size, num_bins=args.num_bins, tau=args.tau,
         use_gau=args.use_gau, gau_hidden_dim=args.gau_hidden_dim, fc_expansion_dim=args.fc_expansion_dim,
-        score_from=args.score_from, score_ch=args.score_ch, score_pool=args.score_pool, aux_mask=args.aux_mask,
+        score_from=args.score_from, score_ch=args.score_ch, score_depth=args.score_depth,
+        score_pool=args.score_pool, aux_mask=args.aux_mask,
     )
 
 
@@ -1031,6 +1032,8 @@ def main():
         parser.error("--aux_mask with --mixup_alpha: a mixed image has two documents and its mixed corners no mask")
     if args.score_pool == "avg_mask" and not args.aux_mask:
         parser.error("--score_pool avg_mask reads the document mask: it needs --aux_mask")
+    if args.score_depth > 1 and not (args.score_from == "c4" and args.score_ch > 0):
+        parser.error("--score_depth 2 deepens the block of the presence output: it needs --score_from c4 and --score_ch > 0")
     if args.fix_edge_target and args.label_smoothing > 0:
         parser.error("--fix_edge_target makes the expected bin equal to the label; the uniform part of --label_smoothing would move it again")
     if (args.lr_schedule == "drops") != (args.lr_drops is not None):

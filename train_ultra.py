@@ -1733,6 +1733,10 @@ def build_parser():
     parser.add_argument("--score_ch", type=int, default=0,
                         help="Channels of a stride-2 separable convolution placed before the pooling of the "
                              "document-presence output (0: none, the output reads the backbone level as it is)")
+    parser.add_argument("--score_depth", type=int, default=1, choices=[1, 2],
+                        help="Blocks of the document-presence output before its pooling: 1 the block of --score_ch; 2 a second "
+                             "one after it (separable convolution, stride 1, --score_ch channels, batch normalization, ReLU6). "
+                             "Only with --score_from c4 and --score_ch > 0")
     parser.add_argument("--score_pool", type=str, default="avg", choices=["avg", "avgmax", "avgmax_fine", "avg_mask"],
                         help="What the document-presence output reads of C5: avg its mean; avgmax its mean and its max; "
                              "avgmax_fine those and the max of C4 after a 1x1 convolution to 32 channels; avg_mask its mean, "
@@ -1831,6 +1835,8 @@ def main():
         parser.error("--aux_mask with --mixup_alpha: a mixed image has two documents and its mixed corners no mask")
     if args.score_pool == "avg_mask" and not args.aux_mask:
         parser.error("--score_pool avg_mask reads the document mask: it needs --aux_mask")
+    if args.score_depth > 1 and not (args.score_from == "c4" and args.score_ch > 0):
+        parser.error("--score_depth 2 deepens the block of the presence output: it needs --score_from c4 and --score_ch > 0")
 
     # Auto-detect val_split name for local datasets
     if args.data_root is not None and args.val_split == "validation":
@@ -1925,6 +1931,7 @@ def main():
         fc_expansion_dim=args.fc_expansion_dim,
         score_from=args.score_from,
         score_ch=args.score_ch,
+        score_depth=args.score_depth,
         score_pool=args.score_pool,
         aux_mask=args.aux_mask,
     )

@@ -1005,6 +1005,7 @@ def build_doccorner_simcc_v3(
     fc_expansion_dim: int = 0,
     score_from: str = "c5",
     score_ch: int = 0,
+    score_depth: int = 1,
     score_pool: str = "avg",
     aux_mask: bool = False,
     score_mask_impl: str = "add",
@@ -1036,6 +1037,9 @@ def build_doccorner_simcc_v3(
         use_gau: Enable Gated Attention Unit for corner relationship modeling (RTMPose-inspired)
         gau_hidden_dim: Hidden dimension for GAU self-attention (default 64)
         fc_expansion_dim: FC expansion dimension before classification (0=disabled, 256=RTMPose default)
+        score_depth: Blocks of the presence output before its pooling, with score_from 'c4' and score_ch > 0: 1 the block
+            score_sepconv (stride 2, score_ch channels) + score_bn + score_relu; 2 a second one after it, score_sepconv2 +
+            score_bn2 + score_relu2 (stride 1, score_ch channels, the same layers).
         score_pool: What the presence output reads of C5. 'avg': its mean. 'avgmax': its mean and its max.
             'avgmax_fine': those and the max of C4 (stride 16) after a 1x1 convolution to 32 channels. 'avg_mask':
             Dense(1) on the mean of C5 (as avg) + w_m x the max of mask_logit read through stop_gradient, w_m the
@@ -1238,6 +1242,11 @@ def build_doccorner_simcc_v3(
                          f"(got {score_from!r}, {score_ch})")
     if score_pool == "avg_mask" and not aux_mask:
         raise ValueError("score_pool 'avg_mask' reads the max of the document mask: it needs aux_mask=True (--aux_mask)")
+    if score_depth not in (1, 2):
+        raise ValueError(f"score_depth must be 1 or 2, got {score_depth!r}")
+    if score_depth > 1 and (score_from != "c4" or score_ch <= 0):
+        raise ValueError(f"score_depth {score_depth} deepens the block of the presence output: it needs score_from 'c4' "
+                         f"and score_ch > 0 (got {score_from!r}, {score_ch})")
     score_source = c5 if score_from == "c5" else c4
     if score_ch > 0:
         # A block of its own before the pooling. Read straight from C4, the output is one neuron on the mean of
@@ -1246,6 +1255,10 @@ def build_doccorner_simcc_v3(
         score_source = layers.SeparableConv2D(score_ch, 3, strides=2, padding="same", use_bias=False, name="score_sepconv")(score_source)
         score_source = layers.BatchNormalization(name="score_bn")(score_source)
         score_source = layers.ReLU(6.0, name="score_relu")(score_source)
+        if score_depth == 2:
+            score_source = layers.SeparableConv2D(score_ch, 3, strides=1, padding="same", use_bias=False, name="score_sepconv2")(score_source)
+            score_source = layers.BatchNormalization(name="score_bn2")(score_source)
+            score_source = layers.ReLU(6.0, name="score_relu2")(score_source)
     score_features = GlobalAveragePool2DAsAvgPool(impl=score_pool_impl_resolved, name="score_gap")(score_source)
     if score_pool in ("avgmax", "avgmax_fine"):
         # A document of 2-10% of the frame covers 1-5 of the 49 cells of C5: the mean all but hides it, the max keeps it.
@@ -1316,6 +1329,7 @@ def create_model(
     fc_expansion_dim: int = 0,
     score_from: str = "c5",
     score_ch: int = 0,
+    score_depth: int = 1,
     score_pool: str = "avg",
     aux_mask: bool = False,
     score_mask_impl: str = "add",
@@ -1341,6 +1355,7 @@ def create_model(
         use_gau: Enable Gated Attention Unit for corner relationships (default False)
         gau_hidden_dim: GAU hidden dimension (default 64)
         fc_expansion_dim: FC expansion dimension (0=disabled, 256=RTMPose default)
+        score_depth: 1 or 2 blocks before the pooling of the presence output (see build_doccorner_simcc_v3)
         score_pool: Pooling of the presence output ('avg', 'avgmax', 'avgmax_fine', 'avg_mask'; see build_doccorner_simcc_v3)
         aux_mask: Output of the document mask, for the loss of training alone (see build_doccorner_simcc_v3)
         score_mask_impl: 'add' (training) or 'fc' (int8 export) for score_pool 'avg_mask' (see build_doccorner_simcc_v3)
@@ -1371,6 +1386,7 @@ def create_model(
         fc_expansion_dim=fc_expansion_dim,
         score_from=score_from,
         score_ch=score_ch,
+        score_depth=score_depth,
         score_pool=score_pool,
         aux_mask=aux_mask,
         score_mask_impl=score_mask_impl,

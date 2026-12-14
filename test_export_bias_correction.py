@@ -127,7 +127,7 @@ def float_model():
     m = M.create_model(backbone=cfg["backbone"], alpha=cfg["alpha"], backbone_weights=None, fpn_ch=cfg["fpn_ch"],
                        simcc_ch=cfg["simcc_ch"], img_size=cfg["img_size"], num_bins=cfg["num_bins"], tau=cfg["tau"],
                        use_gau=cfg["use_gau"], gau_hidden_dim=cfg["gau_hidden_dim"], fc_expansion_dim=cfg["fc_expansion_dim"],
-                       score_from=cfg.get("score_from", "c5"), score_ch=cfg.get("score_ch", 0),
+                       score_from=cfg.get("score_from", "c5"), score_ch=cfg.get("score_ch", 0), score_depth=cfg.get("score_depth", 1),
                        score_pool=cfg.get("score_pool", "avg"), aux_mask=bool(cfg.get("aux_mask", False)))
     m.load_weights(str(RUN / "best_model.weights.h5"))
     return m

@@ -131,6 +131,7 @@ def main():
         fc_expansion_dim=cfg.get("fc_expansion_dim", 256),
         score_from=cfg.get("score_from", "c5"),
         score_ch=cfg.get("score_ch", 0),
+        score_depth=cfg.get("score_depth", 1),
         score_pool=cfg.get("score_pool", "avg"),
         aux_mask=bool(cfg.get("aux_mask", False)),           # its weights are in the file; the inference model leaves it out
     )

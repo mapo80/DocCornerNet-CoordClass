@@ -749,6 +749,7 @@ def main():
         fc_expansion_dim=fc_expansion_dim,
         score_from=str(cfg.get("score_from", "c5")),
         score_ch=int(cfg.get("score_ch", 0)),
+        score_depth=int(cfg.get("score_depth", 1)),
         score_pool=score_pool,
         aux_mask=bool(cfg.get("aux_mask", False)),
     )
@@ -776,6 +777,7 @@ def main():
         fc_expansion_dim=fc_expansion_dim,
         score_from=str(cfg.get("score_from", "c5")),
         score_ch=int(cfg.get("score_ch", 0)),
+        score_depth=int(cfg.get("score_depth", 1)),
         score_pool=score_pool,
         aux_mask=score_pool == "avg_mask",
         score_mask_impl="fc",   # avg_mask: the sum as one FULLY_CONNECTED, delegated by XNNPACK whatever w_m (model.ScoreMaskSum)

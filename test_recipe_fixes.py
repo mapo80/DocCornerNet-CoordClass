@@ -162,7 +162,7 @@ def recipe_command(env, *extra):
         f.write('#!/bin/sh\nshift 2\nfor a in "$@"; do printf "%s\\n" "$a"; done > "$ARGS_OUT"\n')
     os.chmod(fake, 0o755)
     out = os.path.join(tmp, "args.txt")
-    env = {**{k: v for k, v in os.environ.items() if not k.startswith("FIX_") and k not in ("SMALL_DOC_REPEAT", "PRESENCE_MINING", "AUX_MASK", "SCORE_POOL", "MODEL",
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("FIX_") and k not in ("SMALL_DOC_REPEAT", "PRESENCE_MINING", "AUX_MASK", "SCORE_POOL", "SCORE_DEPTH", "MODEL",
                                                                                           "LR_DROPS", "TRAIN_LIST", "VAL_LIST", "EXTRA_DATA")},
            "SPLITS": "original", **env, "PATH": f"{tmp}:{os.environ['PATH']}", "ARGS_OUT": out}
     subprocess.run(["bash", os.path.join(HERE, "train_recipe.sh"), os.path.join(tmp, "ds"), os.path.join(tmp, "out"),

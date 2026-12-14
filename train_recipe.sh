@@ -13,6 +13,10 @@
 #   channels; avg_mask its mean plus w_m times the max of the logit of the mask of AUX_MASK, which it needs: the
 #   branch of the mask then stays in the inference model and the export); unset: the recipe as it was (avg). With
 #   MODEL=slim only avg.
+#   SCORE_DEPTH=1 or 2: --score_depth, the blocks of the document-presence output of MODEL=slim before its pooling: 1 the
+#   block it has (separable convolution of stride 2, 96 channels, batch normalization, ReLU6); 2 a second one after it
+#   (the same layers, stride 1: +10,464 weights, 213,481 in all, two int8 operators more). Needs MODEL=slim; unset: the
+#   recipe as it was (1).
 #   SPLITS=v2_1 (default): train and validation are the lists splits/v2_1/train.txt and val.txt (whole groups
 #   of related images, no copy of a validation image in training; see splits/v2_1/README.md). Their synthetic
 #   validation images are in the folder EXTRA_DATA (default: DocCornerDataset_<SPLITS>_extra next to
@@ -59,7 +63,7 @@
 # from was not recorded: here the backbone starts from the ImageNet weights. The log goes to
 # <output_dir>/<experiment_name>.log as well as to the terminal.
 set -euo pipefail
-[ $# -ge 3 ] || { sed -n '2,60p' "$0"; exit 1; }
+[ $# -ge 3 ] || { sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d'; exit 1; }
 DS=$1; OUT=$2; NAME=$3; shift 3
 SIZE=224
 if [ $# -gt 0 ] && [[ $1 != -* ]]; then SIZE=$1; shift; fi
@@ -80,6 +84,14 @@ if [ -n "${SCORE_POOL+set}" ]; then
     [ "${MODEL:-production}" = production ] || [ "$SCORE_POOL" = avg ] \
         || { echo "SCORE_POOL=$SCORE_POOL needs MODEL=production (slim reads C4 through a block of its own)"; exit 1; }
     MODEL_ARGS+=(--score_pool "$SCORE_POOL")
+fi
+if [ -n "${SCORE_DEPTH+set}" ]; then
+    [ "${MODEL:-production}" = slim ] || { echo "SCORE_DEPTH needs MODEL=slim (production reads C5 as it is)"; exit 1; }
+    case $SCORE_DEPTH in
+        1|2) ;;
+        *) echo "SCORE_DEPTH must be 1 or 2"; exit 1 ;;
+    esac
+    MODEL_ARGS+=(--score_depth "$SCORE_DEPTH")
 fi
 if [ "$(uname)" = Darwin ]; then JIT=(); else JIT=(--jit); fi
 FIX_ARGS=()
