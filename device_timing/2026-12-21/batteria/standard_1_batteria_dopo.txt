@@ -1,0 +1,43 @@
+2026-12-21T12:37:40Z
+Current Battery Service state:
+  AC powered: true
+  USB powered: true
+  Wireless powered: false
+  Dock powered: false
+  Max charging current: 3000000
+ Time when the latest updated value of the Max charging current was sent via battery changed broadcast: +10d11h42m28s968ms
+  Max charging voltage: 5000000
+  Charge counter: 3513
+  status: 2
+  health: 2
+  present: true
+  level: 70
+  scale: 100
+  voltage: 4046
+ Time when the latest updated value of the voltage was sent via battery changed broadcast: +10d12h7m53s628ms
+ The last voltage value sent via the battery changed broadcast: 4037
+  temperature: 350
+  technology: Li-ion
+  Charging state: 0
+  Charging policy: 0
+  Capacity level: 3
+Thermal Status: 0
+	Temperature{mValue=21.0, mType=2, mName=battery, mStatus=0}
+	Temperature{mValue=51.9, mType=0, mName=CPU0, mStatus=0}
+	Temperature{mValue=54.3, mType=0, mName=CPU1, mStatus=0}
+	Temperature{mValue=54.7, mType=0, mName=CPU2, mStatus=0}
+	Temperature{mValue=55.1, mType=0, mName=CPU3, mStatus=0}
+	Temperature{mValue=57.8, mType=0, mName=CPU4, mStatus=0}
+	Temperature{mValue=50.7, mType=0, mName=CPU5, mStatus=0}
+	Temperature{mValue=50.3, mType=0, mName=CPU6, mStatus=0}
+	Temperature{mValue=50.7, mType=0, mName=CPU7, mStatus=0}
+	Temperature{mValue=38.0, mType=1, mName=GPU0, mStatus=0}
+	Temperature{mValue=37.2, mType=1, mName=GPU1, mStatus=0}
+	Temperature{mValue=40.4, mType=1, mName=GPU2, mStatus=0}
+	Temperature{mValue=38.4, mType=1, mName=GPU3, mStatus=0}
+	Temperature{mValue=40.8, mType=9, mName=nsp0, mStatus=0}
+	Temperature{mValue=40.0, mType=9, mName=nsp1, mStatus=0}
+	Temperature{mValue=38.0, mType=9, mName=nsp2, mStatus=0}
+	Temperature{mValue=38.8, mType=9, mName=nsp3, mStatus=0}
+	Temperature{mValue=33.643, mType=3, mName=skin, mStatus=0}
+	Temperature{mValue=35.0, mType=2, mName=battery, mStatus=0}

@@ -1,0 +1,18 @@
+{
+  "candidato": "repghost_058",
+  "pesi_backbone": "imagenet",
+  "macs": 90143300,
+  "macs_parti": {
+    "backbone": 42921152,
+    "fpn": 10085376,
+    "simcc": 36128256,
+    "presenza": 1008516
+  },
+  "pesi_parti": {
+    "backbone": 138288,
+    "fpn": 12352,
+    "simcc": 69848,
+    "presenza": 21061
+  },
+  "pesi_totali": 241549
+}

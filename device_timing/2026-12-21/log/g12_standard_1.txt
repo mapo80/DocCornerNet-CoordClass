@@ -1,0 +1,44 @@
+Warning: Activity not started, intent has been delivered to currently running top-most instance.
+13:22:11 {"status":"Round 1/3: nosimd, produzione_slim_224, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:22:31 {"status":"Round 1/3: nosimd, mnv4s_050, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:22:41 {"status":"Round 1/3: nosimd, g12_mnv4s050_imagenet, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:23:02 {"status":"Round 1/3: nosimd, g12_mnv4s050_imagenet_bc2, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:23:22 {"status":"Round 1/3: simd, mnv4s_050, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:23:32 {"status":"Round 1/3: simd, g12_mnv4s050_imagenet_bc2, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:23:42 {"status":"Round 1/3: simd-threads, produzione_slim_224, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:23:52 {"status":"Round 1/3: simd-threads, produzione_slim_224, 4 threads","isolated":true,"visible":"visible","done":false,"complete":null}
+13:24:02 {"status":"Round 1/3: simd-threads, mnv4s_050, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:24:12 {"status":"Round 1/3: simd-threads, mnv4s_050, 4 threads","isolated":true,"visible":"visible","done":false,"complete":null}
+13:24:22 {"status":"Round 1/3: simd-threads, g12_mnv4s050_imagenet, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:24:32 {"status":"Round 1/3: simd-threads, g12_mnv4s050_imagenet, 4 threads","isolated":true,"visible":"visible","done":false,"complete":null}
+13:24:42 {"status":"Round 1/3: simd-threads, g12_mnv4s050_imagenet_bc2, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:24:52 {"status":"Round 1/3: simd-threads, g12_mnv4s050_imagenet_bc2, 4 threads","isolated":true,"visible":"visible","done":false,"complete":null}
+13:25:02 {"status":"Round 2/3: simd, mnv4s_050, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:25:12 {"status":"Round 2/3: nosimd, g12_mnv4s050_imagenet_bc2, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:25:32 {"status":"Round 2/3: nosimd, g12_mnv4s050_imagenet, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:25:53 {"status":"Round 2/3: nosimd, mnv4s_050, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:26:03 {"status":"Round 2/3: nosimd, produzione_slim_224, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:26:23 {"status":"Round 2/3: simd-threads, g12_mnv4s050_imagenet_bc2, 2 threads","isolated":true,"visible":"visible","done":false,"complete":null}
+13:26:33 {"status":"Round 2/3: simd-threads, g12_mnv4s050_imagenet_bc2, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:26:43 {"status":"Round 2/3: simd-threads, g12_mnv4s050_imagenet, 2 threads","isolated":true,"visible":"visible","done":false,"complete":null}
+13:26:53 {"status":"Round 2/3: simd-threads, g12_mnv4s050_imagenet, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:27:03 {"status":"Round 2/3: simd-threads, mnv4s_050, 2 threads","isolated":true,"visible":"visible","done":false,"complete":null}
+13:27:13 {"status":"Round 2/3: simd-threads, mnv4s_050, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:27:23 {"status":"Round 2/3: simd-threads, produzione_slim_224, 2 threads","isolated":true,"visible":"visible","done":false,"complete":null}
+13:27:33 {"status":"Round 2/3: simd-threads, produzione_slim_224, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:27:43 {"status":"Round 3/3: simd-threads, mnv4s_050, 3 threads","isolated":true,"visible":"visible","done":false,"complete":null}
+13:27:53 {"status":"Round 3/3: simd-threads, g12_mnv4s050_imagenet, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:28:03 {"status":"Round 3/3: simd-threads, g12_mnv4s050_imagenet, 2 threads","isolated":true,"visible":"visible","done":false,"complete":null}
+13:28:13 {"status":"Round 3/3: simd-threads, g12_mnv4s050_imagenet_bc2, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:28:23 {"status":"Round 3/3: simd-threads, g12_mnv4s050_imagenet_bc2, 3 threads","isolated":true,"visible":"visible","done":false,"complete":null}
+13:28:34 {"status":"Round 3/3: nosimd, produzione_slim_224, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:28:54 {"status":"Round 3/3: nosimd, mnv4s_050, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:29:14 {"status":"Round 3/3: nosimd, g12_mnv4s050_imagenet, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:29:24 {"status":"Round 3/3: nosimd, g12_mnv4s050_imagenet_bc2, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:29:44 {"status":"Round 3/3: simd, mnv4s_050, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:29:54 {"status":"Round 3/3: simd, g12_mnv4s050_imagenet_bc2, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:30:04 {"status":"Round 3/3: simd-threads, produzione_slim_224, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:30:14 {"status":"Round 3/3: simd-threads, produzione_slim_224, 3 threads","isolated":true,"visible":"visible","done":false,"complete":null}
+13:30:24 {"status":"Round 3/3: simd-threads, mnv4s_050, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+13:30:34 {"status":"Done. Copy or download the JSON and send it back.","isolated":true,"visible":"visible","done":true,"complete":true}
+salvato /Volumes/T9/Projects/Personal/DocCornerNet/work/gradino11/backbone/telefono/misure/g12_standard_1.json 27924 byte

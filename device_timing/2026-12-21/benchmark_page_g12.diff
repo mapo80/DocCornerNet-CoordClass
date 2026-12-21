@@ -1,0 +1,39 @@
+6c6
+<   <title>Document Scanner - device benchmark</title>
+---
+>   <title>Document Scanner - device benchmark (kit gradino 12: modello MobileNetV4)</title>
+42c42
+<   <h1>Document Scanner - device benchmark</h1>
+---
+>   <h1>Document Scanner - device benchmark <span class="muted">(kit gradino 12: modello MobileNetV4)</span></h1>
+71,72c71,72
+<         <th>Variant</th><th title="corner model: gau_ohem_&lt;size&gt;_int8">Model</th><th>Threads</th>
+<         <th title="detectSegmentationCorners on a 405x720 frame: what the SDK sends for live detection on the mid and high tiers (360x640 on the low tier)">Corners 405</th><th>p90</th><th>fps</th>
+---
+>         <th>Variant</th><th title="corner model of the kit">Model</th><th>Threads</th>
+>         <th title="detectSegmentationCorners on a 338x600 frame, as in the 2026-12-14 measurement">Corners 338</th><th>p90</th><th>fps</th>
+97c97
+<   const BASE = new URL(params.get('assets') || '/', location.href).href.replace(/\/?$/, '/');
+---
+>   const BASE = new URL(params.get('assets') || '../', location.href).href.replace(/\/?$/, '/');
+100,101c100,104
+<     ['slim_224_int8', 'slim_224_int8_simcc.tflite'],                    // default
+<     ['gau_ohem_224_v2_int8', 'gau_ohem_224_v2_int8_simcc.tflite'],      // the default before it
+---
+>     // KIT gradino 12: the production model, the gradino 11 candidate and the final MobileNetV4 model (two exports)
+>     ['produzione_slim_224', 'produzione_slim_224.tflite'],   // slim_224_int8_simcc.tflite of the package
+>     ['mnv4s_050', 'mnv4s_050.tflite'],   // gradino 11 candidate (ImageNet weights, random head)
+>     ['g12_mnv4s050_imagenet', 'g12_mnv4s050_imagenet.tflite'],
+>     ['g12_mnv4s050_imagenet_bc2', 'g12_mnv4s050_imagenet_bc2.tflite'],   // same graph, BIAS_CORRECTION=2
+109c112
+<   const LIVE = { width: 405, height: 720 };
+---
+>   const LIVE = { width: 338, height: 600 };   // KIT: the 2026-12-14 frame (Corners 338)
+236c239
+<   const label = (model) => model.replace('gau_ohem_', '').replace('_int8', '');   // 224, 256, 320
+---
+>   const label = (model) => model;
+255c258
+<       device, config: { length: $('length').value, ...length, frames: FRAMES, frameSize: '720x1280', liveFrameSize: `${LIVE.width}x${LIVE.height}`, filters: FILTERS, orientationModel: ORIENTATION_MODEL, assets: BASE },
+---
+>       device, config: { length: $('length').value, ...length, frames: FRAMES, frameSize: '720x1280', liveFrameSize: `${LIVE.width}x${LIVE.height}`, filters: FILTERS, orientationModel: ORIENTATION_MODEL, assets: BASE, cornerModels: Object.fromEntries(CORNER_MODELS), kit: 'gradino12-mnv4-telefono' },

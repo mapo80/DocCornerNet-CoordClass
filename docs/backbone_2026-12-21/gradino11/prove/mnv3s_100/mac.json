@@ -1,0 +1,18 @@
+{
+  "candidato": "mnv3s_100",
+  "pesi_backbone": "imagenet",
+  "macs": 92050336,
+  "macs_parti": {
+    "backbone": 37857056,
+    "fpn": 16583168,
+    "simcc": 36128256,
+    "presenza": 1481856
+  },
+  "pesi_parti": {
+    "backbone": 210120,
+    "fpn": 17856,
+    "simcc": 69848,
+    "presenza": 30721
+  },
+  "pesi_totali": 328545
+}

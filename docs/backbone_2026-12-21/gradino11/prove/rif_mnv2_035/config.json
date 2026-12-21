@@ -1,0 +1,173 @@
+{
+  "data_root": null,
+  "hf_dataset": "/workspace/DocCornerDataset",
+  "download_hf": null,
+  "hf_token": null,
+  "output_dir": "/workspace/runs",
+  "train_split": "train",
+  "val_split": "validation",
+  "experiment_name": "slim_completo_s0",
+  "backbone": "mobilenetv2",
+  "alpha": 0.35,
+  "backbone_weights": "imagenet",
+  "init_weights": null,
+  "init_partial": false,
+  "fpn_ch": 32,
+  "simcc_ch": 96,
+  "img_size": 224,
+  "num_bins": 224,
+  "tau": 1.0,
+  "use_gau": false,
+  "gau_hidden_dim": 64,
+  "fc_expansion_dim": 0,
+  "score_from": "c4",
+  "score_ch": 96,
+  "score_depth": 1,
+  "score_pool": "avg",
+  "aux_mask": true,
+  "sigma_px": 3.0,
+  "w_simcc": 1.0,
+  "w_coord": 0.5,
+  "w_score": 0.5,
+  "label_smoothing": 0.0,
+  "batch_size": 64,
+  "accumulation_steps": 4,
+  "epochs": 70,
+  "lr": 0.0003,
+  "weight_decay": 0.0001,
+  "warmup_epochs": 5,
+  "patience": 70,
+  "lr_patience": 7,
+  "lr_factor": 0.5,
+  "min_lr": 1e-06,
+  "lr_schedule": "drops",
+  "num_workers": 8,
+  "augment": true,
+  "rotation_range": 25.0,
+  "perspective_intensity": 0.03,
+  "mixup_alpha": 0.0,
+  "ema_decay": 0.999,
+  "hard_mining": true,
+  "hard_mining_score": true,
+  "hard_mining_weight": 2.5,
+  "hard_mining_threshold": 12.0,
+  "hard_mining_top_k": 0.0,
+  "hard_mining_start": 0.22,
+  "log_every": 20,
+  "batches_per_call": 1,
+  "jit": true,
+  "val_resize": "nearest",
+  "cache_dir": "/workspace/cache_384",
+  "seed": 0,
+  "train_list": "/workspace/DocCornerNet/splits/v2_1/crit28_valdocs/train.txt",
+  "val_list": "/workspace/DocCornerNet/splits/v2_1/crit28_valdocs/val.txt",
+  "extra_data": "/workspace/DocCornerDataset_v2_1_extra",
+  "fix_photometry": false,
+  "fix_edge_target": false,
+  "fix_resize": false,
+  "fix_geometry": true,
+  "fix_corner_order": false,
+  "small_doc_repeat": 4,
+  "presence_mining": false,
+  "augment_size": 384,
+  "distill_from": null,
+  "distill_simcc": 0.25,
+  "distill_score": 0.3,
+  "distill_score_tau": 2.0,
+  "worst_corner": 0.0,
+  "doc_crops": 0.0,
+  "border_crops": 0.25,
+  "gray": 0.15,
+  "val_in_train": true,
+  "stem_noise": 0.025,
+  "lr_drops": [
+    37,
+    44,
+    51,
+    58,
+    65
+  ],
+  "platform": "cuda",
+  "mixed_precision": true,
+  "script": "train_fast.py",
+  "run": {
+    "command": "/opt/dcn-venv/bin/python /workspace/DocCornerNet/train_fast.py --hf_dataset /workspace/DocCornerDataset --output_dir /workspace/runs --experiment_name slim_completo_s0 --seed 0 --cache_dir /workspace/cache_384 --jit --batches_per_call 1 --train_list /workspace/DocCornerNet/splits/v2_1/crit28_valdocs/train.txt --val_list /workspace/DocCornerNet/splits/v2_1/crit28_valdocs/val.txt --extra_data /workspace/DocCornerDataset_v2_1_extra --val_in_train --val_resize nearest --backbone mobilenetv2 --alpha 0.35 --backbone_weights imagenet --img_size 224 --num_bins 224 --tau 1.0 --fpn_ch 32 --simcc_ch 96 --score_from c4 --score_ch 96 --sigma_px 3.0 --w_simcc 1.0 --w_coord 0.5 --w_score 0.5 --label_smoothing 0.0 --batch_size 64 --accumulation_steps 4 --epochs 100 --lr 0.0003 --weight_decay 0.0001 --warmup_epochs 5 --lr_schedule drops --lr_drops 37,44,51,58,65 --patience 20 --lr_patience 7 --lr_factor 0.5 --min_lr 1e-06 --augment --rotation_range 10.0 --perspective_intensity 0.03 --mixup_alpha 0.0 --ema_decay 0.999 --hard_mining --hard_mining_score --hard_mining_weight 2.5 --hard_mining_threshold 12.0 --hard_mining_top_k 0.0 --hard_mining_start 0.15 --fix_geometry --aux_mask --small_doc_repeat 4 --augment_size 384 --border_crops 0.25 --gray 0.15 --stem_noise 0.025 --epochs 70 --patience 70 --hard_mining_start 0.22 --rotation_range 25",
+    "cwd": "/workspace",
+    "started": "2026-12-14T22:03:07+00:00",
+    "code": {
+      "folder": "/workspace/DocCornerNet",
+      "sources_sha256": "8165bb45f2df7d57cfb1c1699a502804f0018163952595afcf3131f5047bd6af",
+      "git_commit": "8842935da1eaf00f5366bb5476d5abd98befc328",
+      "git_dirty": false,
+      "git_status": [],
+      "diff_sha256": null,
+      "diff_file": null
+    },
+    "environment": {
+      "host": "675d20baf89f",
+      "os": "Linux-6.8.0-138-generic-x86_64-with-glibc2.39",
+      "python": "3.12.3",
+      "tensorflow": "2.17.1",
+      "keras": "3.13.2",
+      "numpy": "1.26.4",
+      "cuda": "12.3",
+      "cudnn": "8",
+      "gpus": [
+        "NVIDIA A40"
+      ]
+    },
+    "data": {
+      "dataset": "/workspace/DocCornerDataset",
+      "dataset_files_sha1": "dc6d1df0163f5438f154483793fec58cf088c628",
+      "lists": {
+        "train": {
+          "path": "/workspace/DocCornerNet/splits/v2_1/crit28_valdocs/train.txt",
+          "names": 41536,
+          "sha256": "89554281c2b0eec8c8a4e5e42a458e9ab0365d1e4f028c8d18e7412f81993a68"
+        },
+        "val": {
+          "path": "/workspace/DocCornerNet/splits/v2_1/crit28_valdocs/val.txt",
+          "names": 2759,
+          "sha256": "0b2d2e7c12a318b54c6b2d9c8ef3e4122f89ce6f5ddda3d20beefb573e15df00"
+        }
+      },
+      "extra_data": {
+        "path": "/workspace/DocCornerDataset_v2_1_extra",
+        "folders": [
+          "control_synth",
+          "train_emptysynth",
+          "train_handsubst",
+          "train_oldsynth",
+          "train_oldsynth2",
+          "train_smallsynth",
+          "train_subst",
+          "train_synth",
+          "val_synth"
+        ],
+        "files_sha1": "33f799b53a48308cc8cdd36734af9bbeeeddadeb"
+      },
+      "splits": {
+        "train": {
+          "from": "list /workspace/DocCornerNet/splits/v2_1/crit28_valdocs/train.txt",
+          "rows": 41536,
+          "documents": 37250,
+          "names_sha256": "20544ea15c9aea61b2665018c618199eb34c47d2fb70ccb1b5b09706483a64e0",
+          "small_doc_repeat": {
+            "samples_per_epoch": 45499,
+            "rows_by_repeat": {
+              "x1": 38415,
+              "x2": 2700,
+              "x4": 421
+            }
+          }
+        },
+        "val": {
+          "from": "list /workspace/DocCornerNet/splits/v2_1/crit28_valdocs/val.txt",
+          "rows": 2759,
+          "documents": 2407,
+          "names_sha256": "5d73d06cad3b4d00846cfe20922bfcdf9dd4f3c4d2859677827bb8cc8da1c9df"
+        }
+      }
+    }
+  }
+}

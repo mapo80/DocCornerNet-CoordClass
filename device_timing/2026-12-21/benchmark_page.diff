@@ -1,0 +1,46 @@
+6c6
+<   <title>Document Scanner - device benchmark</title>
+---
+>   <title>Document Scanner - device benchmark (kit gradino 11: backbone candidati)</title>
+42c42
+<   <h1>Document Scanner - device benchmark</h1>
+---
+>   <h1>Document Scanner - device benchmark <span class="muted">(kit gradino 11: backbone candidati)</span></h1>
+71,72c71,72
+<         <th>Variant</th><th title="corner model: gau_ohem_&lt;size&gt;_int8">Model</th><th>Threads</th>
+<         <th title="detectSegmentationCorners on a 405x720 frame: what the SDK sends for live detection on the mid and high tiers (360x640 on the low tier)">Corners 405</th><th>p90</th><th>fps</th>
+---
+>         <th>Variant</th><th title="corner model of the kit">Model</th><th>Threads</th>
+>         <th title="detectSegmentationCorners on a 338x600 frame, as in the 2026-12-14 measurement">Corners 338</th><th>p90</th><th>fps</th>
+97c97
+<   const BASE = new URL(params.get('assets') || '/', location.href).href.replace(/\/?$/, '/');
+---
+>   const BASE = new URL(params.get('assets') || '../', location.href).href.replace(/\/?$/, '/');
+100,101c100,111
+<     ['slim_224_int8', 'slim_224_int8_simcc.tflite'],                    // default
+<     ['gau_ohem_224_v2_int8', 'gau_ohem_224_v2_int8_simcc.tflite'],      // the default before it
+---
+>     // KIT gradino 11: the production model and the backbone candidates (ImageNet or random weights: only the time counts)
+>     ['produzione_slim_224', 'produzione_slim_224.tflite'],   // slim_224_int8_simcc.tflite of the package
+>     ['mnv3s_min_100', 'mnv3s_min_100.tflite'],
+>     ['mnv3s_075', 'mnv3s_075.tflite'],
+>     ['mnv3s_075_noclamp', 'mnv3s_075_noclamp.tflite'],   // diagnostic: the RELU6 fused into ADD set to NONE (no qs8 clamp node)
+>     ['mnv3s_100', 'mnv3s_100.tflite'],
+>     ['mnv3s_100_noclamp', 'mnv3s_100_noclamp.tflite'],   // diagnostic: the RELU6 fused into ADD set to NONE (no qs8 clamp node)
+>     ['mnv4s_050', 'mnv4s_050.tflite'],
+>     ['lcnet_050', 'lcnet_050.tflite'],
+>     ['lcnet_050_noclamp', 'lcnet_050_noclamp.tflite'],   // diagnostic: the RELU6 fused into ADD set to NONE (no qs8 clamp node)
+>     ['repghost_058', 'repghost_058.tflite'],
+>     ['rif_mnv2_035', 'rif_mnv2_035.tflite'],   // same architecture as production, exported with the same chain as the candidates
+109c119
+<   const LIVE = { width: 405, height: 720 };
+---
+>   const LIVE = { width: 338, height: 600 };   // KIT: the 2026-12-14 frame (Corners 338)
+236c246
+<   const label = (model) => model.replace('gau_ohem_', '').replace('_int8', '');   // 224, 256, 320
+---
+>   const label = (model) => model;
+255c265
+<       device, config: { length: $('length').value, ...length, frames: FRAMES, frameSize: '720x1280', liveFrameSize: `${LIVE.width}x${LIVE.height}`, filters: FILTERS, orientationModel: ORIENTATION_MODEL, assets: BASE },
+---
+>       device, config: { length: $('length').value, ...length, frames: FRAMES, frameSize: '720x1280', liveFrameSize: `${LIVE.width}x${LIVE.height}`, filters: FILTERS, orientationModel: ORIENTATION_MODEL, assets: BASE, cornerModels: Object.fromEntries(CORNER_MODELS), kit: 'gradino11-backbone-telefono' },

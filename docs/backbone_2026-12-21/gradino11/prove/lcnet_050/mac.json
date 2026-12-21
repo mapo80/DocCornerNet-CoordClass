@@ -1,0 +1,18 @@
+{
+  "candidato": "lcnet_050",
+  "pesi_backbone": "imagenet",
+  "macs": 85344736,
+  "macs_parti": {
+    "backbone": 37795072,
+    "fpn": 10762752,
+    "simcc": 36128256,
+    "presenza": 658656
+  },
+  "pesi_parti": {
+    "backbone": 123440,
+    "fpn": 10432,
+    "simcc": 69848,
+    "presenza": 13921
+  },
+  "pesi_totali": 217641
+}

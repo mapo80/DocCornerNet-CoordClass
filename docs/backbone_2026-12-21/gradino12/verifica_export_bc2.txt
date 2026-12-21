@@ -1,0 +1,8 @@
+2. SQNR int8 (dB) contro il float Keras: immagini della calibrazione 200-299; immagini col bordo
+   C2      32.70    29.41
+   C3      25.24    23.25
+   C4      11.55     3.97
+   simcc   17.92     0.56
+   score   11.31    10.65
+   |logit presenza int8 - float| medio 0.127 (max 0.484)
+   scale int8 delle prese: {'mnv4s_blocks_0_1_relu': 0.0673314779996872, 'mnv4s_blocks_1_1_relu': 0.1001974567770958, 'mnv4s_blocks_2_5_add': 2.9663290977478027}

@@ -1,0 +1,17 @@
+senza correzione: 100 immagini della calibrazione (200-299) + 10 con contenuto al bordo
+
+1. parità float Keras <-> TFLite float, max|diff| / max|Keras| (tutte; solo bordo):
+   C2           2.90e-06   2.44e-06
+   C3           4.84e-06   3.14e-06
+   C4           4.86e-05   1.19e-05
+   simcc_x      2.96e-05   1.45e-05
+   simcc_y      3.34e-05   1.05e-05
+   score_logit  8.87e-04   6.27e-05
+2. SQNR int8 (dB) contro il float Keras: immagini della calibrazione 200-299; immagini col bordo
+   C2      30.55    28.53
+   C3      21.81    21.19
+   C4      10.84     8.76
+   simcc   18.42    10.15
+   score   11.24     8.49
+   |logit presenza int8 - float| medio 0.132 (max 0.368)
+   scale int8 delle prese: {'mnv4s_blocks_0_1_relu': 0.06770490109920502, 'mnv4s_blocks_1_1_relu': 0.10008527338504791, 'mnv4s_blocks_2_5_add': 3.0160999298095703}

@@ -1,0 +1,4 @@
+device benchmark on port 8443:
+  http://localhost:8443/
+  build "kit": add ?assets=/builds/kit/ to the address
+  (plain HTTP: threads are measured only when the phone opens it as localhost, e.g. through adb reverse)

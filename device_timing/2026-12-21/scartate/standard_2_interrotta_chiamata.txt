@@ -1,0 +1,18 @@
+Warning: Activity not started, intent has been delivered to currently running top-most instance.
+12:44:35 {"status":"Round 1/3: nosimd, produzione_slim_224, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+12:44:45 {"status":"Round 1/3: nosimd, mnv3s_min_100, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+12:45:05 {"status":"Round 1/3: nosimd, mnv3s_075_noclamp, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+12:45:25 {"status":"Round 1/3: nosimd, mnv3s_100_noclamp, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+12:45:35 {"status":"Round 1/3: nosimd, mnv4s_050, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+12:45:55 {"status":"Round 1/3: nosimd, lcnet_050_noclamp, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+12:46:15 {"status":"Round 1/3: nosimd, repghost_058, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+12:46:25 {"status":"Round 1/3: nosimd, rif_mnv2_035, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+12:46:45 {"status":"Round 1/3: simd, produzione_slim_224, 1 thread","isolated":true,"visible":"visible","done":false,"complete":null}
+12:46:56 {"status":"Round 1/3: simd, mnv3s_075_noclamp, 1 thread","isolated":true,"visible":"hidden","done":false,"complete":null}
+12:47:06 {"status":"Round 1/3: simd, mnv3s_100_noclamp, 1 thread","isolated":true,"visible":"hidden","done":false,"complete":null}
+12:47:16 {"status":"Round 1/3: simd, lcnet_050_noclamp, 1 thread","isolated":true,"visible":"hidden","done":false,"complete":null}
+12:47:26 {"status":"Round 1/3: simd, rif_mnv2_035, 1 thread","isolated":true,"visible":"hidden","done":false,"complete":null}
+12:47:36 {"status":"Round 1/3: simd-threads, produzione_slim_224, 1 thread","isolated":true,"visible":"hidden","done":false,"complete":null}
+12:47:46 {"status":"Round 1/3: simd-threads, produzione_slim_224, 2 threads","isolated":true,"visible":"hidden","done":false,"complete":null}
+12:47:56 {"status":"Round 1/3: simd-threads, produzione_slim_224, 3 threads","isolated":true,"visible":"hidden","done":false,"complete":null}
+/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino11/backbone/telefono/strumenti/esegui.sh: line 15: 25404 Terminated: 15          node $T/strumenti/leggi_telefono.mjs $T/misure/$N.json $MAX

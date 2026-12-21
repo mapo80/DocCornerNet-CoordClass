@@ -1,0 +1,18 @@
+{
+  "candidato": "mnv4s_050",
+  "pesi_backbone": "imagenet",
+  "macs": 100091776,
+  "macs_parti": {
+    "backbone": 51518208,
+    "fpn": 10963456,
+    "simcc": 36128256,
+    "presenza": 1481856
+  },
+  "pesi_parti": {
+    "backbone": 106496,
+    "fpn": 16064,
+    "simcc": 69848,
+    "presenza": 30721
+  },
+  "pesi_totali": 223129
+}

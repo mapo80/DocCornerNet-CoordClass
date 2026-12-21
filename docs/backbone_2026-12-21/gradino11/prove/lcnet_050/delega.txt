@@ -1,0 +1,1 @@
+prove/lcnet_050/lcnet_050_int8_simcc_app.tflite: partitions=1 plan=1 nodes=160 left:

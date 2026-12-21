@@ -1,0 +1,35 @@
+=== ROSSO: codice di prima (vnext2 f906c30) con le prove nuove
+### /Volumes/T9/Projects/.tmp/py/red_old test_mnv4.py model weights refusals recipe
+RED    test_model: ValueError: Unsupported backbone='mobilenetv4_conv_small'. Use one of: mobilenetv2, mobilenetv3_small, mobilenetv3_large, cspnext.
+RED    test_weights: AttributeError: module 'model' has no attribute 'MNV4S_050_WEIGHTS'
+RED    test_refusals: SystemExit: 2
+RED    test_recipe: AssertionError: []
+4 red
+### /Volumes/T9/Projects/.tmp/py/red_old test_export_bias_correction.py units_mnv4
+RED    test_units_mnv4: ValueError: Unsupported backbone='mobilenetv4_conv_small'. Use one of: mobilenetv2, mobilenetv3_small, mobilenetv3_large, cspnext.
+1 red
+### /Volumes/T9/Projects/.tmp/py/red_old test_mnv3_taps.py
+RED    test_taps: AssertionError: max |training - export|: {'0.75 C3': 3.0033516883850098, '0.75 C4': 3.000000476837158, '1.0 C3': 3.0027015209198, '1.0 C4': 3.000000476837158}
+1 red
+=== VERDE: worktree mnv4
+### /Volumes/T9/Projects/.tmp/vnext2_mnv4 test_mnv4.py model refusals recipe train
+GREEN  test_model: 172,601 weights, 92.95 MMAC; taps mnv4s_blocks_0_1_relu (56, 56, 16), mnv4s_blocks_1_1_relu (28, 28, 32), mnv4s_blocks_2_5_add (14, 14, 48); backbone {'ZeroPadding2D': 4, 'Conv2D': 17, 'BatchNormalization': 24, 'ReLU': 16, 'DepthwiseConv2D': 7, 'Add': 5}
+GREEN  test_refusals: 5 configurations refused by the model; train_fast.py refuses --stem_noise 0.025 (train_fast.py: error: --stem_noise acts on the first depthwise node of MobileNetV2: it nee)
+GREEN  test_recipe: BACKBONE=mnv4s -> --backbone mobilenetv4_conv_small --alpha 0.5 in place of the MobileNetV2 ones; unset/mobilenetv2 = before; 5 refusals
+GREEN  test_train: 3 steps --jit finite, weights and stem moved; mixed_float16 step finite
+all green
+### /Volumes/T9/Projects/.tmp/vnext2_mnv4 test_export_bias_correction.py units units_slim units_mnv4
+GREEN  test_units: 52 nodes, from Conv1_relu to out_relu; another backbone refused (--bias_correction needs the MobileNetV2 or MobileNetV4-Conv-S backbone (layers missing: ['Conv1_relu', 'bn_Conv1', 'expanded_conv_depthwise_BN', 'expanded_conv_depthwise_relu', 'expanded_conv_project_BN']))
+GREEN  test_units_slim: 40 nodes, from Conv1_relu to block_13_expand_relu
+RED    test_units_mnv4: AssertionError: ('c4', 24, ('mnv4s_blocks_2_5_pw_proj_bn', 'mnv4s_blocks_2_5_pw_proj_bn', 'mnv4s_blocks_2_5_exp_relu', 'linear'))
+1 red
+### /Volumes/T9/Projects/.tmp/vnext2_mnv4 test_mnv3_taps.py
+GREEN  test_taps: max |training - export| 0.75 C2 5.2e-08, 0.75 C3 2.8e-09, 0.75 C4 1.1e-12, 1.0 C2 6.0e-08, 1.0 C3 2.1e-09, 1.0 C4 6.0e-13
+all green
+### /Volumes/T9/Projects/.tmp/vnext2_mnv4 test_recipe_fixes.py recipe
+GREEN  test_recipe_variables: 90 arguments in the plain recipe; FIX_PHOTOMETRY=1 -> +['--fix_photometry'] -[], FIX_EDGE_TARGET=1 -> +['--fix_edge_target'] -[], FIX_NO_GAU=1 -> +[] -['--use_gau'], FIX_RESIZE=1 -> +['--fix_resize'] -['--val_resize', 'nearest'], FIX_GEOMETRY=1 -> +['--fix_geometry'] -[], FIX_CORNER_ORDER=1 -> +['--fix_corner_order'] -[], PRESENCE_MINING=1 -> +['--presence_mining'] -[], AUX_MASK=1 -> +['--aux_mask'] -[]; SMALL_DOC_REPEAT=4 -> +['--small_doc_repeat', '4'], =1 nothing, 0/x/-2 refused; SCORE_POOL=avg/avgmax/avgmax_fine -> +['--score_pool', <pooling>] after the model options, max/empty refused, with MODEL=slim only avg; SCORE_POOL=avg_mask with AUX_MASK=1 -> +['--score_pool', 'avg_mask'] and --aux_mask, refused without AUX_MASK=1 and with MODEL=slim; LR_DROPS=37,44,51,58,65 -> --lr_schedule drops --lr_drops 37,44,51,58,65 in place of --lr_schedule plateau, a later --lr_drops wins; VAL_LIST absolute or relative -> --val_list <file>, missing or with SPLITS=original refused; FIX_GEOMETRY=1 with FIX_CORNER_ORDER=1 refused by train_fast.py: train_fast.py: error: --fix_corner_order with --fix_geometry: --fix_geometry puts the corners in the order convention already
+all green
+### /Volumes/T9/Projects/.tmp/vnext2_mnv4 test_mnv4.py off unchanged_export
+GREEN  test_off: recipe commands unchanged ({'production': 90, 'slim': 89}), models 203,017/547,003 weights as before, short run: weights 8652810d0dd0, history df74e9ab7d00, 75 config keys as before + 11 new options
+GREEN  test_unchanged_export: sha256 3d0ccd3e72da2d63 as before
+all green

@@ -1,0 +1,1 @@
+prove/mnv4s_050/mnv4s_050_int8_simcc_app.tflite: partitions=1 plan=1 nodes=100 left:

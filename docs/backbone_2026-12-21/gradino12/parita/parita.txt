@@ -1,0 +1,11 @@
+tensori di timm così come sono, stessi ingressi (12):
+  c2 (56, 56, 16) max|diff| 2.62e-05  scala max|timm| 37.67  rel 6.96e-07
+  c3 (28, 28, 32) max|diff| 3.80e-05  scala max|timm| 30.90  rel 1.23e-06
+  c4 (14, 14, 48) max|diff| 1.27e-03  scala max|timm| 574.10  rel 2.22e-06
+  c5 (7, 7, 480) max|diff| 1.24e-05  scala max|timm| 5.92  rel 2.10e-06
+file dei pesi di model.py == conversione con normalizzazione nello stem: True
+pesi di model.py su foto ImageNet contro timm sulle stesse foto (x-0,5)/0,5 (8 foto):
+  c2 interno max|diff| 1.34e-05  intero 2.73e-01  scala 14.30
+  c3 interno max|diff| 2.17e-05  intero 4.68e-01  scala 16.50
+  c4 interno max|diff| 1.33e-01  intero 1.40e+01  scala 347.29
+  c5 interno max|diff| 1.24e-01  intero 2.17e-01  scala 6.66

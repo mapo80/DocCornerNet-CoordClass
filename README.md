@@ -86,6 +86,20 @@ Raw results: `device_timing/2026-12-14/standard_1.json`, `standard_2.json` (and 
 | `leggero_288` | `5d0d548f402cb31f` | 390,560 |
 | `leggero_320` | `38ba4bbd4e2e20ba` | 388,192 |
 
+**2026-12-21: backbone candidates and MobileNetV4-Conv-S 0.5.** Same phone (Android 17, Chrome 159.0.8154.107,
+charging over USB, battery 74% to 62%, 31 to 35 °C), same page and frame ("Corners 338", now
+`results[].cornerLiveMs`), the WASM binaries of the package (the trimmed XNNPACK build of `document-scanner` commit
+`3bec6c6`), two Standard runs per kit. With 1 thread (`simd`, the steadiest column) the production model
+(`slim_224_int8`) takes 21.6 ms; MobileNetV4-Conv-S 0.5 with the taps at the stage outputs (92.95 MMAC, the
+configuration chosen for the next training) 20.6 ms (0.95 of it in the same round; `nosimd` 0.86, 2 threads 0.88–0.91,
+4 threads 0.83–0.85; 3 threads too bimodal to rank, best rounds 6.1–7.3 ms against 8.3); MobileNetV3-Small
+minimalistic 18.9 ms; MobileNetV4 with the taps at the expansions, RepGhostNet 0.58 and the rest about the same as
+production. MobileNetV3-Small 0.75 and 1.0 and PP-LCNet 0.5 do **not load** in the app's WASM build
+(`load returned -3`): their hard-swish leaves int8 ADD nodes with a fused ReLU6, XNNPACK 585e73e6 turns that into a
+separate int8 clamp node, and the trimmed build has no int8 clamp kernel table (`xnn_init_s8_clamp_config`). Data,
+method, tables, scripts and incidents: `device_timing/2026-12-21/README.md` (in Italian); the whole backbone study:
+`docs/backbone_2026-12-21.it.md`.
+
 ---
 
 ## Int8 conversion: where accuracy is lost and what recovers it (2026-12-14)
