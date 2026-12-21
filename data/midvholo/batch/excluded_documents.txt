@@ -1,0 +1,16 @@
+document_id	reason
+ID_id01_04	controllo esterno MIDV-Holo (ext_midvholo_ctrl.txt): tutte le sue 7 clip fuori dal training
+ID_id02_05	controllo esterno MIDV-Holo (ext_midvholo_ctrl.txt): tutte le sue 7 clip fuori dal training
+ID_id03_02	controllo esterno MIDV-Holo (ext_midvholo_ctrl.txt): tutte le sue 7 clip fuori dal training
+ID_id04_02	controllo esterno MIDV-Holo (ext_midvholo_ctrl.txt): tutte le sue 7 clip fuori dal training
+ID_id05_02	controllo esterno MIDV-Holo (ext_midvholo_ctrl.txt): tutte le sue 7 clip fuori dal training
+ID_id08_02	controllo esterno MIDV-Holo (ext_midvholo_ctrl.txt): tutte le sue 7 clip fuori dal training
+ID_id09_02	controllo esterno MIDV-Holo (ext_midvholo_ctrl.txt): tutte le sue 7 clip fuori dal training
+ID_id10_02	controllo esterno MIDV-Holo (ext_midvholo_ctrl.txt): tutte le sue 7 clip fuori dal training
+passport_psp01_05	controllo esterno MIDV-Holo (ext_midvholo_ctrl.txt): tutte le sue 7 clip fuori dal training
+passport_psp02_05	controllo esterno MIDV-Holo (ext_midvholo_ctrl.txt): tutte le sue 7 clip fuori dal training
+passport_psp03_05	controllo esterno MIDV-Holo (ext_midvholo_ctrl.txt): tutte le sue 7 clip fuori dal training
+passport_psp05_03	controllo esterno MIDV-Holo (ext_midvholo_ctrl.txt): tutte le sue 7 clip fuori dal training
+passport_psp07_04	controllo esterno MIDV-Holo (ext_midvholo_ctrl.txt): tutte le sue 7 clip fuori dal training
+passport_psp08_05	controllo esterno MIDV-Holo (ext_midvholo_ctrl.txt): tutte le sue 7 clip fuori dal training
+passport_psp09_01	controllo esterno MIDV-Holo (ext_midvholo_ctrl.txt): tutte le sue 7 clip fuori dal training

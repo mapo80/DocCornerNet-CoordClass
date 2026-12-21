@@ -44,7 +44,7 @@ import train_ultra as U
 HERE = Path(__file__).resolve().parent
 BEFORE = os.environ.get("AUX_MASK_BEFORE", "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino6/aux_mask/baseline_off.npz")
 REF_DELEGATION = os.environ.get("REF_DELEGATION",
-                                "/Volumes/T9/Projects/Linksmt/document-scanner/xnnrt/tests/native/build/ref_delegation")
+                                "/Volumes/T9/Projects/Linksmt/document-scanner/src/native/xnnrt/tests/native/build/ref_delegation")
 GRID = 28                                   # cells of fpn_p3_refine at 224 px
 Skip = P.Skip
 

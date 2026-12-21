@@ -4,12 +4,20 @@
 # TensorFlow computes on the GPU.
 #
 #   bash setup_remote.sh [work_dir]          work_dir defaults to /workspace
+#   DATASET_SETS="v2_1/variants/train_midvholo v2_1/crit28_valdocs/val" bash setup_remote.sh [work_dir]
+#
+# The dataset is made by data/prepara_dataset.py (DATASET.md): the folders the sets read, from their source at a fixed
+# revision (data/sources.json: Hugging Face at a commit, MIDV-Holo rebuilt from its FTP file), every image and label
+# checked against the manifests (data/manifests/); a difference stops the setup. DATASET_SETS names the sets (ids of
+# data/manifests/index.json or the list files they were written from, separated by spaces); unset, every set whose
+# folders are all on Hugging Face (the whole published dataset). The report is <work_dir>/prepara_dataset.json.
 #
 # Leaves in <work_dir>:
 #   DocCornerNet/        the code (branch vnext2); a folder already there is kept as it is
 #   DocCornerDataset/    the dataset, from Hugging Face (public: no token)
-#   DocCornerDataset_v2_1_extra/   the synthetic images of the split lists splits/v2_1 (the folder v2_1_extra of
-#                        the dataset), next to the dataset: where train_recipe.sh looks for EXTRA_DATA
+#   DocCornerDataset_v2_1_extra/   the extra folders of the split lists splits/v2_1 (the folder v2_1_extra of the
+#                        dataset, and the batches rebuilt from their source), next to the dataset: where
+#                        train_recipe.sh looks for EXTRA_DATA
 #   env.sh               `source` it before running anything: activates the environment
 # The environment itself goes in /opt/dcn-venv, on the disk of the container: it is local (fast), and it is
 # rebuilt in a few minutes by running this script again after the machine has been stopped.
@@ -21,11 +29,11 @@ W=${1:-/workspace}
 VENV=/opt/dcn-venv
 REPO_URL=https://github.com/mapo80/DocCornerNet-CoordClass.git
 BRANCH=vnext2
-DATASET=mapo80/DocCornerDataset
 # The versions every test of this branch ran on. TensorFlow 2.17 has packages for Python 3.9 to 3.12.
-# TensorFlow 2.17 needs NumPy 1: pyarrow and OpenCV are held at the last versions known to work with it.
+# TensorFlow 2.17 needs NumPy 1: pyarrow and OpenCV are held at the last versions known to work with it. Pillow is
+# the version the MIDV-Holo batch was made with: with it the batch is rebuilt byte for byte (data/midvholo/rebuild.py).
 PACKAGES=("tensorflow[and-cuda]==2.17.1" "keras==3.13.2" "numpy==1.26.4" "pyarrow==23.0.1"
-          "opencv-python-headless==4.11.0.86" pillow tqdm shapely huggingface_hub)
+          "opencv-python-headless==4.11.0.86" "pillow==12.1.1" tqdm shapely huggingface_hub)
 
 step() { echo; echo "=== $*"; }
 
@@ -71,23 +79,8 @@ else
 fi
 
 step "Dataset in $W/DocCornerDataset"
-hf download "$DATASET" --repo-type dataset --local-dir "$W/DocCornerDataset" \
-    --include "*.parquet" --include "*.json" --include "*.jsonl" --include "*.md" --include "v2_1_extra/*/names.txt" --quiet
-for split in train val test test_reviewed val_synth; do
-    shards=$(find "$W/DocCornerDataset/$split" -name '*.parquet' 2>/dev/null | wc -l | tr -d ' ')
-    printf "%-14s %s shard(s)\n" "$split" "$shards"
-    [ "$shards" -gt 0 ] || { echo "the split $split was not downloaded"; exit 1; }
-done
-# The synthetic images of the split lists are a folder of the dataset repository, read apart from the dataset
-# (--extra_data): moved next to it, so that the dataset folder holds the dataset only.
-rm -rf "$W/DocCornerDataset_v2_1_extra"
-mv "$W/DocCornerDataset/v2_1_extra" "$W/DocCornerDataset_v2_1_extra"
-for split in train_synth val_synth control_synth; do
-    shards=$(find "$W/DocCornerDataset_v2_1_extra/$split" -name '*.parquet' 2>/dev/null | wc -l | tr -d ' ')
-    printf "%-14s %s shard(s)\n" "$split" "$shards"
-    [ "$shards" -gt 0 ] && [ -f "$W/DocCornerDataset_v2_1_extra/$split/names.txt" ] \
-        || { echo "the folder v2_1_extra/$split was not downloaded whole"; exit 1; }
-done
+# shellcheck disable=SC2086
+python "$W/DocCornerNet/data/prepara_dataset.py" ${DATASET_SETS:---all-published} --out "$W"
 
 step "TensorFlow on the GPU"
 python - <<'EOF'

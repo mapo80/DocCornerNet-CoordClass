@@ -48,7 +48,7 @@ CALIBRATION = Path(os.environ.get("BC_CALIBRATION", f"{D}/dataset/calibrazione_v
 BEFORE_SHA256 = os.environ.get("BC_BEFORE_SHA256", "3d0ccd3e72da2d6368e448d88da40bcbf2a3edf073c429191623ea6dcc596406")
 DATASET = Path(os.environ.get("BC_DATASET", f"{D}/dataset/DocCornerDataset_v2_compact"))
 REF_DELEGATION = os.environ.get("REF_DELEGATION",
-                                "/Volumes/T9/Projects/Linksmt/document-scanner/xnnrt/tests/native/build/ref_delegation")
+                                "/Volumes/T9/Projects/Linksmt/document-scanner/src/native/xnnrt/tests/native/build/ref_delegation")
 COMPARE_IMAGES = 100
 _EXPORTS = {}
 

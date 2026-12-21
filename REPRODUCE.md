@@ -17,7 +17,10 @@ Every command below is run from the repository folder unless it says otherwise.
   itself took 52 minutes (70 epochs each), after about 3 minutes of image decoding. A container disk of 50 GB held the
   dataset, its extra folder and the two caches (5.9 GB each).
 - Versions (those of `setup_remote.sh`): TensorFlow 2.17.1 (`tensorflow[and-cuda]`), Keras 3.13.2, NumPy 1.26.4,
-  pyarrow 23.0.1, opencv-python-headless 4.11.0.86; Pillow, tqdm, shapely and huggingface_hub unpinned. Python 3.10 to 3.12.
+  pyarrow 23.0.1, opencv-python-headless 4.11.0.86; tqdm, shapely and huggingface_hub unpinned. Python 3.10 to 3.12. The original
+  runs had Pillow unpinned; `setup_remote.sh` now pins Pillow 12.1.1 (the version the MIDV-Holo batch was made with, DATASET.md),
+  which the training of this candidate does not depend on: its images are the bytes of the dataset, checked by their SHA-256,
+  decoded by OpenCV (`train_ultra.py`, Pillow only as a fallback).
 - The export machine of the delivered files: macOS arm64, Python 3.11.14, TensorFlow 2.17.1, Keras 3.13.2, NumPy 1.26.4,
   pyarrow 23.0.1, Pillow 12.1.1. The measure of `t` (step 8) needs macOS: the test bench builds a native library with clang++.
 
@@ -32,7 +35,10 @@ cd /workspace/DocCornerNet
 It leaves `/workspace/DocCornerNet` (branch `vnext2`, which must hold `splits/v2_1/crit28/`), `/workspace/DocCornerDataset`
 (`mapo80/DocCornerDataset` of Hugging Face, public) and `/workspace/DocCornerDataset_v2_1_extra` (its folder `v2_1_extra`:
 among others `train_subst`, `train_oldsynth`, `train_smallsynth` of the base list and `train_handsubst` of this one).
-It stops if the GPU is not seen by TensorFlow.
+It stops if the GPU is not seen by TensorFlow. The dataset is made by `data/prepara_dataset.py`: Hugging Face at the commit
+of `data/sources.json`, every image and label of the lists checked against `data/manifests/` (the lists of this candidate:
+`v2_1/crit28/train` and `v2_1/crit28/val`); it stops at the first difference. How to rebuild the dataset of any run:
+[DATASET.md](DATASET.md).
 
 ## 3. Check the lists
 

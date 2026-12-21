@@ -1,0 +1,121 @@
+# MIDV-Holo: identities kept apart as an external control (never in training): identity, then its clips (images/<clip>/img_*.jpg, markup/<clip>/*.json)
+identity	ID_id01_04
+identity	ID_id02_05
+identity	ID_id03_02
+identity	ID_id04_02
+identity	ID_id05_02
+identity	ID_id08_02
+identity	ID_id09_02
+identity	ID_id10_02
+identity	passport_psp01_05
+identity	passport_psp02_05
+identity	passport_psp03_05
+identity	passport_psp05_03
+identity	passport_psp07_04
+identity	passport_psp08_05
+identity	passport_psp09_01
+clip	fraud/copy_without_holo/ID/id01_04_01	ID_id01_04	C	iphone	38
+clip	fraud/copy_without_holo/ID/id02_05_01	ID_id02_05	B	samsung	43
+clip	fraud/copy_without_holo/ID/id03_02_01	ID_id03_02	A	iphone	40
+clip	fraud/copy_without_holo/ID/id04_02_01	ID_id04_02	A	samsung	44
+clip	fraud/copy_without_holo/ID/id05_02_01	ID_id05_02	B	iphone	39
+clip	fraud/copy_without_holo/ID/id08_02_01	ID_id08_02	C	samsung	48
+clip	fraud/copy_without_holo/ID/id09_02_01	ID_id09_02	D	iphone	41
+clip	fraud/copy_without_holo/ID/id10_02_01	ID_id10_02	D	samsung	41
+clip	fraud/copy_without_holo/passport/psp01_05_01	passport_psp01_05	B	iphone	52
+clip	fraud/copy_without_holo/passport/psp02_05_01	passport_psp02_05	B	samsung	41
+clip	fraud/copy_without_holo/passport/psp03_05_01	passport_psp03_05	C	iphone	40
+clip	fraud/copy_without_holo/passport/psp05_03_01	passport_psp05_03	A	iphone	46
+clip	fraud/copy_without_holo/passport/psp07_04_01	passport_psp07_04	A	iphone	33
+clip	fraud/copy_without_holo/passport/psp08_05_01	passport_psp08_05	E	samsung	41
+clip	fraud/copy_without_holo/passport/psp09_01_01	passport_psp09_01	E	iphone	37
+clip	fraud/photo_holo_copy/ID/id01_04_01	ID_id01_04	C	iphone	38
+clip	fraud/photo_holo_copy/ID/id02_05_01	ID_id02_05	B	samsung	40
+clip	fraud/photo_holo_copy/ID/id03_02_01	ID_id03_02	A	iphone	40
+clip	fraud/photo_holo_copy/ID/id04_02_01	ID_id04_02	A	samsung	47
+clip	fraud/photo_holo_copy/ID/id05_02_01	ID_id05_02	B	iphone	44
+clip	fraud/photo_holo_copy/ID/id08_02_01	ID_id08_02	C	samsung	50
+clip	fraud/photo_holo_copy/ID/id09_02_01	ID_id09_02	D	iphone	39
+clip	fraud/photo_holo_copy/ID/id10_02_01	ID_id10_02	D	samsung	44
+clip	fraud/photo_holo_copy/passport/psp01_05_01	passport_psp01_05	B	iphone	40
+clip	fraud/photo_holo_copy/passport/psp02_05_01	passport_psp02_05	B	samsung	39
+clip	fraud/photo_holo_copy/passport/psp03_05_01	passport_psp03_05	C	iphone	46
+clip	fraud/photo_holo_copy/passport/psp05_03_01	passport_psp05_03	A	iphone	42
+clip	fraud/photo_holo_copy/passport/psp07_04_01	passport_psp07_04	A	iphone	43
+clip	fraud/photo_holo_copy/passport/psp08_05_01	passport_psp08_05	E	samsung	45
+clip	fraud/photo_holo_copy/passport/psp09_01_01	passport_psp09_01	E	iphone	40
+clip	fraud/photo_replacement/ID/id01_04_01	ID_id01_04	C	iphone	40
+clip	fraud/photo_replacement/ID/id02_05_01	ID_id02_05	B	samsung	39
+clip	fraud/photo_replacement/ID/id03_02_01	ID_id03_02	A	iphone	40
+clip	fraud/photo_replacement/ID/id04_02_01	ID_id04_02	A	samsung	46
+clip	fraud/photo_replacement/ID/id05_02_01	ID_id05_02	B	iphone	45
+clip	fraud/photo_replacement/ID/id08_02_01	ID_id08_02	C	samsung	46
+clip	fraud/photo_replacement/ID/id09_02_01	ID_id09_02	D	iphone	44
+clip	fraud/photo_replacement/ID/id10_02_01	ID_id10_02	D	samsung	43
+clip	fraud/photo_replacement/passport/psp01_05_01	passport_psp01_05	B	iphone	59
+clip	fraud/photo_replacement/passport/psp02_05_01	passport_psp02_05	B	samsung	41
+clip	fraud/photo_replacement/passport/psp03_05_01	passport_psp03_05	C	iphone	39
+clip	fraud/photo_replacement/passport/psp05_03_01	passport_psp05_03	A	iphone	37
+clip	fraud/photo_replacement/passport/psp07_04_01	passport_psp07_04	A	iphone	65
+clip	fraud/photo_replacement/passport/psp08_05_01	passport_psp08_05	E	samsung	39
+clip	fraud/photo_replacement/passport/psp09_01_01	passport_psp09_01	E	iphone	45
+clip	fraud/pseudo_holo_copy/ID/id01_04_01	ID_id01_04	C	iphone	41
+clip	fraud/pseudo_holo_copy/ID/id02_05_01	ID_id02_05	B	samsung	59
+clip	fraud/pseudo_holo_copy/ID/id03_02_01	ID_id03_02	A	iphone	45
+clip	fraud/pseudo_holo_copy/ID/id04_02_01	ID_id04_02	A	samsung	48
+clip	fraud/pseudo_holo_copy/ID/id05_02_01	ID_id05_02	B	iphone	43
+clip	fraud/pseudo_holo_copy/ID/id08_02_01	ID_id08_02	C	samsung	40
+clip	fraud/pseudo_holo_copy/ID/id09_02_01	ID_id09_02	D	iphone	44
+clip	fraud/pseudo_holo_copy/ID/id10_02_01	ID_id10_02	D	samsung	38
+clip	fraud/pseudo_holo_copy/passport/psp01_05_01	passport_psp01_05	B	iphone	39
+clip	fraud/pseudo_holo_copy/passport/psp02_05_01	passport_psp02_05	B	samsung	44
+clip	fraud/pseudo_holo_copy/passport/psp03_05_01	passport_psp03_05	C	iphone	43
+clip	fraud/pseudo_holo_copy/passport/psp05_03_01	passport_psp05_03	A	iphone	42
+clip	fraud/pseudo_holo_copy/passport/psp07_04_01	passport_psp07_04	A	iphone	44
+clip	fraud/pseudo_holo_copy/passport/psp08_05_01	passport_psp08_05	E	samsung	44
+clip	fraud/pseudo_holo_copy/passport/psp09_01_01	passport_psp09_01	E	iphone	39
+clip	origins/ID/id01_04_01	ID_id01_04	C	iphone	38
+clip	origins/ID/id01_04_02	ID_id01_04	C	iphone	44
+clip	origins/ID/id01_04_03	ID_id01_04	C	iphone	39
+clip	origins/ID/id02_05_01	ID_id02_05	B	samsung	38
+clip	origins/ID/id02_05_02	ID_id02_05	B	samsung	38
+clip	origins/ID/id02_05_03	ID_id02_05	B	samsung	43
+clip	origins/ID/id03_02_01	ID_id03_02	A	iphone	51
+clip	origins/ID/id03_02_02	ID_id03_02	A	iphone	45
+clip	origins/ID/id03_02_03	ID_id03_02	A	iphone	39
+clip	origins/ID/id04_02_01	ID_id04_02	A	samsung	40
+clip	origins/ID/id04_02_02	ID_id04_02	A	samsung	38
+clip	origins/ID/id04_02_03	ID_id04_02	A	samsung	45
+clip	origins/ID/id05_02_01	ID_id05_02	B	iphone	43
+clip	origins/ID/id05_02_02	ID_id05_02	B	iphone	45
+clip	origins/ID/id05_02_03	ID_id05_02	B	iphone	44
+clip	origins/ID/id08_02_01	ID_id08_02	C	samsung	44
+clip	origins/ID/id08_02_02	ID_id08_02	C	samsung	43
+clip	origins/ID/id08_02_03	ID_id08_02	C	samsung	44
+clip	origins/ID/id09_02_01	ID_id09_02	D	iphone	51
+clip	origins/ID/id09_02_02	ID_id09_02	D	iphone	40
+clip	origins/ID/id09_02_03	ID_id09_02	D	iphone	43
+clip	origins/ID/id10_02_01	ID_id10_02	D	samsung	56
+clip	origins/ID/id10_02_02	ID_id10_02	D	samsung	43
+clip	origins/ID/id10_02_03	ID_id10_02	D	samsung	40
+clip	origins/passport/psp01_05_01	passport_psp01_05	B	iphone	41
+clip	origins/passport/psp01_05_02	passport_psp01_05	B	iphone	51
+clip	origins/passport/psp01_05_03	passport_psp01_05	B	iphone	45
+clip	origins/passport/psp02_05_01	passport_psp02_05	B	samsung	50
+clip	origins/passport/psp02_05_02	passport_psp02_05	B	samsung	41
+clip	origins/passport/psp02_05_03	passport_psp02_05	B	samsung	41
+clip	origins/passport/psp03_05_01	passport_psp03_05	C	iphone	41
+clip	origins/passport/psp03_05_02	passport_psp03_05	C	iphone	46
+clip	origins/passport/psp03_05_03	passport_psp03_05	C	iphone	57
+clip	origins/passport/psp05_03_01	passport_psp05_03	A	iphone	44
+clip	origins/passport/psp05_03_02	passport_psp05_03	A	iphone	44
+clip	origins/passport/psp05_03_03	passport_psp05_03	A	iphone	43
+clip	origins/passport/psp07_04_01	passport_psp07_04	A	iphone	45
+clip	origins/passport/psp07_04_02	passport_psp07_04	A	iphone	39
+clip	origins/passport/psp07_04_03	passport_psp07_04	A	iphone	33
+clip	origins/passport/psp08_05_01	passport_psp08_05	E	samsung	44
+clip	origins/passport/psp08_05_02	passport_psp08_05	E	samsung	43
+clip	origins/passport/psp08_05_03	passport_psp08_05	E	samsung	44
+clip	origins/passport/psp09_01_01	passport_psp09_01	E	iphone	43
+clip	origins/passport/psp09_01_02	passport_psp09_01	E	iphone	43
+clip	origins/passport/psp09_01_03	passport_psp09_01	E	iphone	42

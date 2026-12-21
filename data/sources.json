@@ -1,0 +1,41 @@
+{
+ "about": "Where every folder named by the manifests (data/manifests/) comes from. data/prepara_dataset.py reads this file. huggingface: the folder `path` of the dataset repository at the fixed commit `revision` (not a branch or a tag: a commit cannot change). midvholo: rebuilt from the original source by data/midvholo/rebuild.py. local: only in the local copy of the author, published nowhere (it has to be copied by hand, or published: DATASET.md).",
+ "huggingface": {
+  "repo": "mapo80/DocCornerDataset",
+  "repo_type": "dataset",
+  "revision": "65fc3ea47a0c933727bee74b42d91b2785ebc1b0",
+  "revision_note": "main on 2026-12-14 10:13 (card: v2_1_extra/train_handsubst). From the tag v2 (77267f8b, 2026-12-10) to this commit the data files were only added, never changed or removed: every folder below is the one every run of the registry downloaded. The tag v2.1 (e1fa351b) has the dataset and only control_synth, train_synth, val_synth of v2_1_extra.",
+  "root_files": ["README.md", "dataset_info.json", "provenance.jsonl"],
+  "license": "other: compiled from open datasets, each with its license (README.md of the dataset, section Data Sources and Licenses); the synthetic images are made from images of the dataset and carry the licenses of their sources"
+ },
+ "external": {
+  "midvholo": {
+   "what": "MIDV-Holo: clips of artificial ID documents and passports (Smart Engines), frames as JPEG in images.tar",
+   "url": "ftp://smartengines.com/midv-holo/images.tar",
+   "size": 14166804480,
+   "last_modified": "2023-01-24T15:13:56Z",
+   "license": "CC BY-SA 2.5 (Smart Engines; faces: Generated Photos, whose attribution is asked in derivative works)",
+   "recipe": "data/midvholo/rebuild.py (record of the batch in data/midvholo/batch/, index of the tar in data/midvholo/images_tar_index.tsv.gz)"
+  }
+ },
+ "folders": {
+  "train": {"from": "huggingface", "path": "train"},
+  "val": {"from": "huggingface", "path": "val"},
+  "val_synth": {"from": "huggingface", "path": "val_synth"},
+  "test": {"from": "huggingface", "path": "test"},
+  "test_reviewed": {"from": "huggingface", "path": "test_reviewed"},
+  "extra/control_synth": {"from": "huggingface", "path": "v2_1_extra/control_synth"},
+  "extra/train_synth": {"from": "huggingface", "path": "v2_1_extra/train_synth"},
+  "extra/val_synth": {"from": "huggingface", "path": "v2_1_extra/val_synth"},
+  "extra/train_subst": {"from": "huggingface", "path": "v2_1_extra/train_subst"},
+  "extra/train_oldsynth": {"from": "huggingface", "path": "v2_1_extra/train_oldsynth"},
+  "extra/train_smallsynth": {"from": "huggingface", "path": "v2_1_extra/train_smallsynth"},
+  "extra/train_oldsynth2": {"from": "huggingface", "path": "v2_1_extra/train_oldsynth2"},
+  "extra/train_emptysynth": {"from": "huggingface", "path": "v2_1_extra/train_emptysynth"},
+  "extra/train_handsubst": {"from": "huggingface", "path": "v2_1_extra/train_handsubst"},
+  "extra/train_midvholo": {"from": "midvholo", "note": "1,251 frames of MIDV-Holo (2026-12-21), not on Hugging Face"},
+  "extra/train_midvhand": {"from": "local", "note": "512 frames of MIDV-2019 videos with a hand, labels by SAM + LSD (gradino 6, 2026-12-13; work/gradino6/midv_mano); only in DocCornerDataset_v2_1_extra of the author"},
+  "extra/train_midvhand_empty": {"from": "local", "note": "182 empty scenes of the same process (gradino 6); only in the local copy; no list of the registry reads it"},
+  "extra/train_targetsynth": {"from": "local", "note": "38 synthetic documents (gradino 6); only in the local copy; no list of the registry reads it"}
+ }
+}

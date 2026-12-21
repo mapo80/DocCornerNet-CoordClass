@@ -1,0 +1,8 @@
+name	folder	sha256	is_negative	tl_x	tl_y	tr_x	tr_y	br_x	br_y	bl_x	bl_y
+ctrlsynthdoc_000000.jpg	extra/control_synth	e2364fa2e594c2eda58a5e74854eedbac70bb75d5583a1dc0ebaedcf3f9e7910	0	0.021623	0.048434	0.40691	0.026336	0.452567	0.500525	0.081162	0.517551
+ctrlsynthdoc_000002.jpg	extra/control_synth	91327d1f56857fca2530c0ad41b2f1c4b3fbc0411684ddec29398f273dac7893	0	0.035259	0.279321	0.853567	0.294587	0.827241	0.502908	0.028508	0.485805
+ctrlsynthdoc_000004.jpg	extra/control_synth	65cb362fa0dc3631ea24dcaa3cf99cb9a758eb3ccfed45715ff7517e4d505338	0	0.022786	0.673309	0.651533	0.66242	0.656664	0.943243	0.042645	0.950063
+ctrlsynthempty_000001.jpg	extra/control_synth	14be0fd0053d3fa69e7040604404fa3d881c396bec5b8cb69898e394288b3134	1	nan	nan	nan	nan	nan	nan	nan	nan
+ctrlsynthempty_000003.jpg	extra/control_synth	b7b7f0ea090ad14ff92737c6a38a2fe116959029a008c455c1c1e151db0f6933	1	nan	nan	nan	nan	nan	nan	nan	nan
+ctrlsynthempty_000005.jpg	extra/control_synth	1927b08620e3f7f58b5c6b43d8e0c168a3609728b1ca1f90563a0b34d11f94b8	1	nan	nan	nan	nan	nan	nan	nan	nan
+ctrlsynthempty_000006.jpg	extra/control_synth	4130916a39922191de75db15aebe4221abf8d6bb23bfd9987b34f43f441bdf44	1	nan	nan	nan	nan	nan	nan	nan	nan

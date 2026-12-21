@@ -23,6 +23,15 @@ DocCornerNet detects the four corners of documents in images using a novel appro
 
 ---
 
+## The dataset of every training
+
+Every list a training reads (`splits/v2_1/`) has a manifest in `data/manifests/` (for every name: its folder, the SHA-256 of the
+image bytes, the label) and `data/prepara_dataset.py` rebuilds the data of any run from their sources at a fixed revision
+(Hugging Face at a commit, MIDV-Holo from its FTP file) and checks it row by row: [DATASET.md](DATASET.md) (in Italian).
+`setup_remote.sh` prepares the dataset with it.
+
+---
+
 ## On-device timing (2026-12-14)
 
 Time of the corner detection on one phone, for the production model and for the light model (`MODEL=slim`,

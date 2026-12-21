@@ -1,0 +1,955 @@
+{
+ "format": 1,
+ "manifests": {
+  "folders/test": {
+   "names_from": "every row of the folder test",
+   "names_sha256": null,
+   "resolve": [
+    "test"
+   ],
+   "rows": 6652,
+   "folders": {
+    "test": 6652
+   },
+   "manifest": "folders/test.tsv",
+   "manifest_sha256": "d98f618acc737c259d09275e0c64aa03388961028bfedecb5241f2bacb83e27f"
+  },
+  "folders/test_reviewed": {
+   "names_from": "every row of the folder test_reviewed",
+   "names_sha256": null,
+   "resolve": [
+    "test_reviewed"
+   ],
+   "rows": 535,
+   "folders": {
+    "test_reviewed": 535
+   },
+   "manifest": "folders/test_reviewed.tsv",
+   "manifest_sha256": "6d612d19babf9ce16acd972b7a79a243d7b8a3c04a69730b8627a5fc980ef116"
+  },
+  "folders/train": {
+   "names_from": "every row of the folder train",
+   "names_sha256": null,
+   "resolve": [
+    "train"
+   ],
+   "rows": 40968,
+   "folders": {
+    "train": 40968
+   },
+   "manifest": "folders/train.tsv",
+   "manifest_sha256": "326683c21e5f05f6923444fbd1bf65d7327e5fbbc7febdafd58b88ea636bf14f"
+  },
+  "folders/val": {
+   "names_from": "every row of the folder val",
+   "names_sha256": null,
+   "resolve": [
+    "val"
+   ],
+   "rows": 8645,
+   "folders": {
+    "val": 8645
+   },
+   "manifest": "folders/val.tsv",
+   "manifest_sha256": "704cab247b731fe21c35a8b5682c81208ce43f09096f239972082396d1b43249"
+  },
+  "folders/val_synth": {
+   "names_from": "every row of the folder val_synth",
+   "names_sha256": null,
+   "resolve": [
+    "val_synth"
+   ],
+   "rows": 1000,
+   "folders": {
+    "val_synth": 1000
+   },
+   "manifest": "folders/val_synth.tsv",
+   "manifest_sha256": "c4f1098e1889401c86d0ff67ecc256012076fcdee3975aef8b4bbcfc220462fa"
+  },
+  "v2_1/control": {
+   "names_from": "splits/v2_1/control.txt",
+   "names_sha256": "4f55f44ce51ffb98653bb2f0f7c6e897a90cd1a6a81dea2a1e6ae389b3dfc25f",
+   "resolve": [
+    "train"
+   ],
+   "rows": 2300,
+   "folders": {
+    "train": 2300
+   },
+   "manifest": "v2_1/control.tsv",
+   "manifest_sha256": "3c63a3777be93cf119f5ef4cb9fc6e059b637b19bcb3d3446d86321b64179bdd"
+  },
+  "v2_1/control_synth": {
+   "names_from": "splits/v2_1/control_synth.txt",
+   "names_sha256": "c1e6de7c871b3cad514f5e878eab22b1f7a5de285c7603cee4c771337996cd4a",
+   "resolve": [
+    "extra/control_synth"
+   ],
+   "rows": 7,
+   "folders": {
+    "extra/control_synth": 7
+   },
+   "manifest": "v2_1/control_synth.tsv",
+   "manifest_sha256": "a50bb215e6467c20ea21bd95ce1f6817969d5704d0bead6069e284eb6343c316"
+  },
+  "v2_1/crit28/train": {
+   "names_from": "splits/v2_1/crit28/train.txt",
+   "names_sha256": "01139293102edc1b0d491b70c28393d9c46e99cd9c9aec987239620b796c62a3",
+   "resolve": "training",
+   "rows": 39137,
+   "folders": {
+    "extra/train_handsubst": 801,
+    "extra/train_oldsynth": 1924,
+    "extra/train_smallsynth": 4439,
+    "extra/train_subst": 4783,
+    "extra/train_synth": 230,
+    "train": 21200,
+    "val": 5760
+   },
+   "manifest": "v2_1/crit28/train.tsv",
+   "manifest_sha256": "14ee072cdec56c362b518920b350c8793603a87cb2fc5d30b6da981035a6d063"
+  },
+  "v2_1/crit28/val": {
+   "names_from": "splits/v2_1/crit28/val.txt",
+   "names_sha256": "0b2d2e7c12a318b54c6b2d9c8ef3e4122f89ce6f5ddda3d20beefb573e15df00",
+   "resolve": "training",
+   "rows": 2759,
+   "folders": {
+    "extra/val_synth": 10,
+    "train": 1433,
+    "val": 1316
+   },
+   "manifest": "v2_1/crit28/val.tsv",
+   "manifest_sha256": "473ad6f1d0aa59cfd1e0533cb623dbfb8bea47b1d49a76a2ed57cb34e5b47fc2"
+  },
+  "v2_1/crit28_valdocs/train": {
+   "names_from": "splits/v2_1/crit28_valdocs/train.txt",
+   "names_sha256": "89554281c2b0eec8c8a4e5e42a458e9ab0365d1e4f028c8d18e7412f81993a68",
+   "resolve": "training",
+   "rows": 41536,
+   "folders": {
+    "extra/train_handsubst": 801,
+    "extra/train_oldsynth": 1924,
+    "extra/train_smallsynth": 4439,
+    "extra/train_subst": 4783,
+    "extra/train_synth": 230,
+    "extra/val_synth": 8,
+    "train": 22627,
+    "val": 6724
+   },
+   "manifest": "v2_1/crit28_valdocs/train.tsv",
+   "manifest_sha256": "05526c2bbffdd24d2a60ec83949a12aeff8613074348bc6eb7622d74a224a694"
+  },
+  "v2_1/crit28_valdocs/val": {
+   "names_from": "splits/v2_1/crit28_valdocs/val.txt",
+   "names_sha256": "0b2d2e7c12a318b54c6b2d9c8ef3e4122f89ce6f5ddda3d20beefb573e15df00",
+   "resolve": "training",
+   "rows": 2759,
+   "folders": {
+    "extra/val_synth": 10,
+    "train": 1433,
+    "val": 1316
+   },
+   "manifest": "v2_1/crit28_valdocs/val.tsv",
+   "manifest_sha256": "473ad6f1d0aa59cfd1e0533cb623dbfb8bea47b1d49a76a2ed57cb34e5b47fc2"
+  },
+  "v2_1/test_clean": {
+   "names_from": "splits/v2_1/test_clean.txt",
+   "names_sha256": "c8aa74051ec194210cfec89cde8359ca69fb7d86a185cd8cc426ea51cd1cba43",
+   "resolve": [
+    "test"
+   ],
+   "rows": 4686,
+   "folders": {
+    "test": 4686
+   },
+   "manifest": "v2_1/test_clean.tsv",
+   "manifest_sha256": "58cca4f3dc08c454a6d450f40727b7e623b65b8282ac0060f7eca9c6c7083c10"
+  },
+  "v2_1/test_seen": {
+   "names_from": "splits/v2_1/test_seen.txt",
+   "names_sha256": "691d769b6fe60a0cb7f1e7131afb40445aea2545658cb616c95947daec2980dc",
+   "resolve": [
+    "test"
+   ],
+   "rows": 1966,
+   "folders": {
+    "test": 1966
+   },
+   "manifest": "v2_1/test_seen.tsv",
+   "manifest_sha256": "240d2e6abdff69597079687d6bd480ca32a2b261ee4d8a4955c79df1109837f4"
+  },
+  "v2_1/train": {
+   "names_from": "splits/v2_1/train.txt",
+   "names_sha256": "afff70d7e87debd6c5701764d4bdf07f803a0057c11658b62616202fc109704f",
+   "resolve": "training",
+   "rows": 27162,
+   "folders": {
+    "extra/train_synth": 230,
+    "train": 21175,
+    "val": 5757
+   },
+   "manifest": "v2_1/train.tsv",
+   "manifest_sha256": "34f40e04b30979786d39142caf1814b5e5c312cdfe81f4d9d875a771a5bbfbfa"
+  },
+  "v2_1/val": {
+   "names_from": "splits/v2_1/val.txt",
+   "names_sha256": "c1f2c8a7f9879d204688aeb3c13e1b279659be682d455f3c28b4620faeb105cd",
+   "resolve": "training",
+   "rows": 2767,
+   "folders": {
+    "extra/val_synth": 10,
+    "train": 1438,
+    "val": 1319
+   },
+   "manifest": "v2_1/val.tsv",
+   "manifest_sha256": "e0fc53c026dbb804d51a5bc00f2ef8c32d2da222e55478d0fffdd303fcad5621"
+  },
+  "v2_1/variants/train_extra_empty": {
+   "names_from": "splits/v2_1/variants/train_extra_empty.txt",
+   "names_sha256": "5c563458bbe2e69974e83562b8fbf15edac96974a284f6c5771a17e15671a220",
+   "resolve": "training",
+   "rows": 38707,
+   "folders": {
+    "extra/train_emptysynth": 399,
+    "extra/train_oldsynth": 1924,
+    "extra/train_smallsynth": 4439,
+    "extra/train_subst": 4783,
+    "extra/train_synth": 230,
+    "train": 21175,
+    "val": 5757
+   },
+   "manifest": "v2_1/variants/train_extra_empty.tsv",
+   "manifest_sha256": "461eb8682488398624addce7c43adadbabd4654627526a0ae855dbc392d9c066"
+  },
+  "v2_1/variants/train_mask_midvhand": {
+   "names_from": "splits/v2_1/variants/train_mask_midvhand.txt",
+   "names_sha256": "008792dc86a743f21d605d01d5f2827688b23559c1f95b4a48098e3abc56ba66",
+   "resolve": "training",
+   "rows": 38308,
+   "folders": {
+    "extra/train_midvhand": 342,
+    "extra/train_oldsynth": 1924,
+    "extra/train_smallsynth": 4097,
+    "extra/train_subst": 4783,
+    "extra/train_synth": 230,
+    "train": 21175,
+    "val": 5757
+   },
+   "manifest": "v2_1/variants/train_mask_midvhand.tsv",
+   "manifest_sha256": "2b019e167033343c9403ab0e6e4e0fef5196eafbf5452e90c63367a1ba64aedf"
+  },
+  "v2_1/variants/train_midvholo": {
+   "names_from": "splits/v2_1/variants/train_midvholo.txt",
+   "names_sha256": "5ab20106496bcb8b6806d66eb9f143fd9233ff72e83ee86a97eb6d6faa2fcb31",
+   "resolve": "training",
+   "rows": 42787,
+   "folders": {
+    "extra/train_handsubst": 801,
+    "extra/train_midvholo": 1251,
+    "extra/train_oldsynth": 1924,
+    "extra/train_smallsynth": 4439,
+    "extra/train_subst": 4783,
+    "extra/train_synth": 230,
+    "extra/val_synth": 8,
+    "train": 22627,
+    "val": 6724
+   },
+   "manifest": "v2_1/variants/train_midvholo.tsv",
+   "manifest_sha256": "48f78209fea172a6b84de5a45533eb270968a8f43c7a93df735c4501048dfce5"
+  },
+  "v2_1/variants/train_subst_oldsynth": {
+   "names_from": "splits/v2_1/variants/train_subst_oldsynth.txt",
+   "names_sha256": "2c818c2c42a89b4d37de21907c161c5a5272a036d0074c6e48fb41ca38da3c57",
+   "resolve": "training",
+   "rows": 33240,
+   "folders": {
+    "extra/train_oldsynth": 1295,
+    "extra/train_subst": 4783,
+    "extra/train_synth": 230,
+    "train": 21175,
+    "val": 5757
+   },
+   "manifest": "v2_1/variants/train_subst_oldsynth.tsv",
+   "manifest_sha256": "e5c243f3db0111e12425c6620e0d4564a267a792860a69f36d10522fefc30e7b"
+  },
+  "v2_1/variants/train_subst_oldsynth_smallsynth": {
+   "names_from": "splits/v2_1/variants/train_subst_oldsynth_smallsynth.txt",
+   "names_sha256": "f01b4e9eae74e7ff94374f5c087c5dfd4d585bd3ce4b95d8f843b86b495f5558",
+   "resolve": "training",
+   "rows": 38308,
+   "folders": {
+    "extra/train_oldsynth": 1924,
+    "extra/train_smallsynth": 4439,
+    "extra/train_subst": 4783,
+    "extra/train_synth": 230,
+    "train": 21175,
+    "val": 5757
+   },
+   "manifest": "v2_1/variants/train_subst_oldsynth_smallsynth.tsv",
+   "manifest_sha256": "d9bfd388b930c542dd433d21f5bd9c8f19661420fa6b65cc7d69818c27a44f66"
+  },
+  "v2_1/variants/train_subst_oldsynth_smallsynth_oldsynth2": {
+   "names_from": "splits/v2_1/variants/train_subst_oldsynth_smallsynth_oldsynth2.txt",
+   "names_sha256": "2dc82fdc8b6732ee1952a1255806fe2d07540bde85de440e3edb390e5158556a",
+   "resolve": "training",
+   "rows": 39473,
+   "folders": {
+    "extra/train_oldsynth": 1924,
+    "extra/train_oldsynth2": 1165,
+    "extra/train_smallsynth": 4439,
+    "extra/train_subst": 4783,
+    "extra/train_synth": 230,
+    "train": 21175,
+    "val": 5757
+   },
+   "manifest": "v2_1/variants/train_subst_oldsynth_smallsynth_oldsynth2.tsv",
+   "manifest_sha256": "a2293a3a3b81e122dc413c2311b1df7f2213f53ecc7b638f71377c6ba38ee8bc"
+  },
+  "v2_1/variants/train_subst_oldsynth_tutti": {
+   "names_from": "splits/v2_1/variants/train_subst_oldsynth_tutti.txt",
+   "names_sha256": "7ae8f3c9420461906437c3f00549d48406bedc328252ef967a57f8a7bc5eb3a0",
+   "resolve": "training",
+   "rows": 34259,
+   "folders": {
+    "extra/train_oldsynth": 2314,
+    "extra/train_subst": 4783,
+    "extra/train_synth": 230,
+    "train": 21175,
+    "val": 5757
+   },
+   "manifest": "v2_1/variants/train_subst_oldsynth_tutti.tsv",
+   "manifest_sha256": "4e6d503e82e1bfafb75390b537cde82d08363547de53507b3238bd2e089606c0"
+  }
+ },
+ "runs": {
+  "base_v21/s0": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "base_v21/s2": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "base_v21/s4": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "gradino1/g1_d13_s0": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "gradino1/g1_d13_s2": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "gradino1/g1_d1_s0": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "gradino1/g1_d1_s2": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "gradino1/g1_d2_s0": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "gradino1/g1_d2_s2": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "gradino1/g1_d3_s0": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "gradino1/g1_d3_s2": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "gradino1/g1_d5_s0": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "gradino1/g1_d5_s2": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "gradino1/g1_small_s0": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "gradino1/g1_small_s2": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "gradino2/subst_oldsynth_s0": {
+   "train": "v2_1/variants/train_subst_oldsynth",
+   "val": "v2_1/val"
+  },
+  "gradino2/subst_oldsynth_smallsynth_oldsynth2_rep_s0": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth_oldsynth2",
+   "val": "v2_1/val"
+  },
+  "gradino2/subst_oldsynth_smallsynth_rep_geom_s0": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino2/subst_oldsynth_smallsynth_rep_order_pm_s0": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino2/subst_oldsynth_smallsynth_rep_order_s0": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino2/subst_oldsynth_smallsynth_rep_pm_s0": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino2/subst_oldsynth_smallsynth_rep_s0": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino2/subst_oldsynth_smallsynth_s0": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino2/subst_oldsynth_tutti_s0": {
+   "train": "v2_1/variants/train_subst_oldsynth_tutti",
+   "val": "v2_1/val"
+  },
+  "gradino2_finale/subst_oldsynth_smallsynth_rep_geom_s0_final": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino2_finale/subst_oldsynth_smallsynth_rep_order_s0_final": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino2_finale/subst_oldsynth_smallsynth_rep_s0_final": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6/aux_mask_s0": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6/extra_empty_s0": {
+   "train": "v2_1/variants/train_extra_empty",
+   "val": "v2_1/val"
+  },
+  "gradino6/mask70_s0": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6/mask_order70_s0": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6/mask_order70_s2": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6/mask_order_midv70_s0": {
+   "train": "v2_1/variants/train_mask_midvhand",
+   "val": "v2_1/val"
+  },
+  "gradino6/mask_order_score70_s0": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6/pool_avgmax_fine_s0": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6/pool_avgmax_s0": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6/rif70_s2": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6_epoche/mask70_s0_e60": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6_epoche/mask70_s0_e65": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6_epoche/mask70_s0_e70": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6_epoche/mask70_s0_m606570": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6_epoche/mask_order70_s0_e60": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6_epoche/mask_order70_s0_e65": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6_epoche/mask_order70_s0_e70": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6_epoche/mask_order70_s0_m606570": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6_epoche/mask_order70_s2_e65": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6_epoche/mask_order70_s2_e70": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6_epoche/mask_order_midv70_s0_e65": {
+   "train": "v2_1/variants/train_mask_midvhand",
+   "val": "v2_1/val"
+  },
+  "gradino6_epoche/mask_order_midv70_s0_e70": {
+   "train": "v2_1/variants/train_mask_midvhand",
+   "val": "v2_1/val"
+  },
+  "gradino6_epoche/mask_order_score70_s0_e65": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6_epoche/mask_order_score70_s0_e70": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6_epoche/rif70_s2_e65": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6_epoche/rif70_s2_e70": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6_finale/aux_mask_s0_final": {
+   "train": "v2_1/variants/train_subst_oldsynth_smallsynth",
+   "val": "v2_1/val"
+  },
+  "gradino6_finale/extra_empty_s0_final": {
+   "train": "v2_1/variants/train_extra_empty",
+   "val": "v2_1/val"
+  },
+  "gradino7/mask_order_crit70_s0": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino7/mask_order_crit70_s2": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino7_epoche/mask_order_crit70_s0_e65": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino7_epoche/mask_order_crit70_s0_e70": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino7_epoche/mask_order_crit70_s2_e65": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino7_epoche/mask_order_crit70_s2_e70": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino7_finale/mask_order_crit70_s0_bc1_senza_offset": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino7_finale/mask_order_crit70_s0_bc1_t": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino7_finale/mask_order_crit70_s0_t": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino7_finale/mask_order_crit70_s2_bc1_senza_offset": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino7_finale/mask_order_crit70_s2_bc1_t": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino7_finale/mask_order_crit70_s2_t": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8/big224_r384_s0": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8/slim_a05_f48_c128_s0": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8/slim_a05_s0": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8/slim_bordo_n025_s0": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8/slim_bordo_n050_s0": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8/slim_bordo_s0": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8/slim_completo_s0": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino8/slim_crit70_s0": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8/slim_d2_crit70_s0": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8/slim_in384_s0": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8/slim_kd384_s0": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8/slim_r384_s0": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8/teacher384_s0": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_epoche/slim_a05_f48_c128_s0_e70": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_epoche/slim_a05_f48_c128_s0_e70_bc2": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_epoche/slim_a05_s0_e70": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_epoche/slim_a05_s0_e70_bc2": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_epoche/slim_bordo_n025_s0_e70": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_epoche/slim_bordo_n025_s0_e70_bc2": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_epoche/slim_bordo_n050_s0_e70": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_epoche/slim_bordo_n050_s0_e70_bc2": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_epoche/slim_bordo_s0_e70": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_epoche/slim_bordo_s0_e70_bc2": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_epoche/slim_completo_s0_e70": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino8_epoche/slim_completo_s0_e70_bc2": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino8_epoche/slim_crit70_s0_e70": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_epoche/slim_d2_crit70_s0_e70": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_epoche/slim_in384_s0_e70": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_epoche/slim_kd384_s0_e70": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_epoche/slim_r384_s0_e70": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_epoche/slim_r384_s0_e70_bc2": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_finale/candidato_t3_tau05": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_finale/completo_bc2_t3_tau05": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino8_finale/controllo_senza_opzioni": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_finale/leggero_t2_tau05": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_finale/leggero_t3_tau05": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_finale/leggero_t3_tau1": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_finale/slim_a05_f48_c128_s0_bc2_tau05_t": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_finale/slim_a05_s0_bc2_tau05_t": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_finale/slim_bordo_n025_s0_bc2_t3_tau05": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_finale/slim_bordo_n025_s0_t3_tau05": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_finale/slim_bordo_n050_s0_bc2_t3_tau05": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_finale/slim_bordo_n050_s0_t3_tau05": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_finale/slim_bordo_s0_bc2_t3_tau05": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_finale/slim_bordo_s0_t3_tau05": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino8_finale/slim_completo_s0_bc2_t3_tau05": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino8_finale/slim_completo_s0_t3_tau05": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino8_finale/slim_r384_s0_bc2_tau05_t": {
+   "train": "v2_1/crit28/train",
+   "val": "v2_1/crit28/val"
+  },
+  "gradino9/slim_completo_kd_s0": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9/slim_completo_kdang_s0": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9/slim_completo_sup2d_s0": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9/slim_completo_worst_s0": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9_epoche/slim_completo_kd_s0_e70": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9_epoche/slim_completo_kd_s0_e70_bc2": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9_epoche/slim_completo_kdang_s0_e70": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9_epoche/slim_completo_kdang_s0_e70_bc2": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9_epoche/slim_completo_sup2d_s0_e70": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9_epoche/slim_completo_sup2d_s0_e70_bc2": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9_epoche/slim_completo_worst_s0_e70": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9_epoche/slim_completo_worst_s0_e70_bc2": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9_finale/slim_completo_kd_s0_bc2_t3_tau05": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9_finale/slim_completo_kd_s0_t3_tau05": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9_finale/slim_completo_kdang_s0_bc2_t3_tau05": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9_finale/slim_completo_kdang_s0_t3_tau05": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9_finale/slim_completo_sup2d_s0_bc2_t3_tau05": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9_finale/slim_completo_sup2d_s0_t3_tau05": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9_finale/slim_completo_worst_s0_bc2_t3_tau05": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "gradino9_finale/slim_completo_worst_s0_t3_tau05": {
+   "train": "v2_1/crit28_valdocs/train",
+   "val": "v2_1/crit28_valdocs/val"
+  },
+  "pod_a40_20261212/runs/base_v21_s0": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "pod_a40_20261212/runs/base_v21_s2": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "pod_a40_20261212/runs/base_v21_s4": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "pod_a40_20261212/runs/g1_d13_s0": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "pod_a40_20261212/runs/g1_d13_s2": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "pod_a40_20261212/runs/g1_d1_s0": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "pod_a40_20261212/runs/g1_d1_s2": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "pod_a40_20261212/runs/g1_d2_s0": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "pod_a40_20261212/runs/g1_d2_s2": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "pod_a40_20261212/runs/g1_d3_s0": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "pod_a40_20261212/runs/g1_d3_s2": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "pod_a40_20261212/runs/g1_d5_s0": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "pod_a40_20261212/runs/g1_d5_s2": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "pod_a40_20261212/runs/g1_small8_s0": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "pod_a40_20261212/runs/g1_small_s0": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "pod_a40_20261212/runs/g1_small_s2": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "pod_a40_20261212/runs/g1_small_s4": {
+   "train": "v2_1/train",
+   "val": "v2_1/val"
+  },
+  "v2_recipe_224_a40": {
+   "train": "folders/train",
+   "val": "folders/val"
+  },
+  "v2_recipe_224_appresize_a40": {
+   "train": "folders/train",
+   "val": "folders/val"
+  },
+  "v2_recipe_224_r2_a40": {
+   "train": "folders/train",
+   "val": "folders/val"
+  },
+  "v2_slim96_224_a40": {
+   "train": "folders/train",
+   "val": "folders/val"
+  },
+  "v2_slim_224_a40": {
+   "train": "folders/train",
+   "val": "folders/val"
+  }
+ }
+}
