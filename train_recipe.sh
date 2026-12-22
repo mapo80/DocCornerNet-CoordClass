@@ -40,12 +40,16 @@
 #   WORST_CORNER=W (--worst_corner, from 0 to 1): the coordinate loss of a document is (1 - W) * the mean over its four corners
 #   + W * the worst of the four (a corner's loss: the mean of its |dx| and |dy|), with the same sample weights; the SimCC,
 #   presence, mask and distillation terms do not change. 0 or unset: the recipe as it was. Proposed: 0.25.
+#   TEST_LIST=FILE (--test_list; for example splits/v2_1/test_clean.txt): every 5 epochs and at the last one G, Q and R@95 on those test images, in the
+#   log and in history.json. Only to watch: the weights are bit for bit those without it. Unset: the recipe as it was.
 #   DOC_CROPS=P (--doc_crops, from 0 to 1): with probability P a training sample is replaced, after the augmentation, by a
-#   square crop around its document (side 1.4 to 2.0 times the larger side of the document's box, centre moved up to 10% of
+#   square crop around its document (side 1.05 to 1.7 times the larger side of the document's box, centre moved up to 10% of
 #   the side, document always inside; a document that fills the frame stays as it is), or, with no document, by a random
 #   square crop of 0.35 to 0.75 of the image; labels and mask follow. With AUGMENT_SIZE the crop is taken from the S-px image
 #   and resized to the input; with DISTILL_FROM the teacher sees the same crop at S px. Not with --mixup_alpha. 0 or unset: the
 #   recipe as it was. Proposed: 0.2.
+#   ZOOM_EXTRA=P (--zoom_extra, from 0 to 1): P times the samples of an epoch are added as crops around their document (those of DOC_CROPS), the full
+#   views all stay. Not with DOC_CROPS. 0 or unset: the recipe as it was.
 #   BORDER_CROPS=P (--border_crops, from 0 to 1): with probability P a training sample with a document is replaced, after the
 #   augmentation, by a square crop in which a border of the crop cuts the document: a side of the frame at random, the cut 10 to 45%
 #   of the document's extent along that axis deep; accepted only if exactly two adjacent corners fall outside by more than 2 px (of the
@@ -56,6 +60,10 @@
 #   --mixup_alpha. 0 or unset: the recipe as it was. Proposed: 0.25.
 #   GRAY=P (--gray, from 0 to 1): with probability P a training sample is turned to grayscale (Rec. 601 luma in the three channels),
 #   before the normalization and before brightness, contrast and saturation. 0 or unset: the recipe as it was. Proposed: 0.15.
+#   BLUR=P (--blur, from 0 to 1): with probability P a training sample, with a document or without (the same share of both), is blurred, the
+#   last step of the student's input, after the crops and the reduction to the input: a Gaussian of sigma 0.4 to 3 px on both axes (out of
+#   focus) and, half of the times, one of 0 to 5 px along one axis at random (motion: up to 5.8 px with the first); px of an input of 224, scaled with the image size. Labels,
+#   mask and the image the teacher sees do not change. 0 or unset: the recipe as it was. Proposed: 0.3.
 #   VAL_IN_TRAIN=1 (--val_in_train): TRAIN_LIST may hold names of VAL_LIST (splits/v2_1/crit28_valdocs: the validation documents are trained on, so the
 #   validation numbers of the log are no check of the model; the presence threshold is read on the empty scenes, which stay out of training). Without
 #   it a name in both lists is refused. Needs lists (not SPLITS=original). 0 or unset: the recipe as it was.
@@ -164,6 +172,12 @@ case $SPLITS in
        DATA_ARGS=(--train_list "$TRAIN_LIST" --val_list "$VAL_LIST"
                   --extra_data "$EXTRA_DATA") ;;
 esac
+if [ -n "${TEST_LIST:-}" ]; then
+    [ "$SPLITS" != original ] || { echo "TEST_LIST needs lists (SPLITS=original has none)"; exit 1; }
+    [[ $TEST_LIST == /* ]] || TEST_LIST=$HERE/$TEST_LIST
+    [ -f "$TEST_LIST" ] || { echo "no file $TEST_LIST (TEST_LIST)"; exit 1; }
+    DATA_ARGS+=(--test_list "$TEST_LIST")
+fi
 if on VAL_IN_TRAIN; then
     [ "$SPLITS" != original ] || { echo "VAL_IN_TRAIN needs lists (SPLITS=original has none)"; exit 1; }
     DATA_ARGS+=(--val_in_train)
@@ -196,8 +210,10 @@ probability() {      # $1 variable of a number from 0 to 1, $2 its option: added
 EXP_ARGS=()
 probability WORST_CORNER --worst_corner
 probability DOC_CROPS --doc_crops
+probability ZOOM_EXTRA --zoom_extra
 probability BORDER_CROPS --border_crops
 probability GRAY --gray
+probability BLUR --blur
 if [ -n "${STEM_NOISE+set}" ]; then
     [[ $STEM_NOISE =~ ^(0|0\.[0-9]+)$ ]] && awk -v v="$STEM_NOISE" 'BEGIN { exit !(v <= 0.2) }' \
         || { echo "STEM_NOISE must be a number from 0 to 0.2"; exit 1; }

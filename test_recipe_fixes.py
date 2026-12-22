@@ -165,7 +165,7 @@ def recipe_command(env, *extra):
     env = {**{k: v for k, v in os.environ.items() if not k.startswith("FIX_") and k not in ("SMALL_DOC_REPEAT", "PRESENCE_MINING", "AUX_MASK", "SCORE_POOL", "SCORE_DEPTH", "MODEL",
                                                                                           "LR_DROPS", "TRAIN_LIST", "VAL_LIST", "EXTRA_DATA",
                                                                                           "AUGMENT_SIZE", "DISTILL_FROM", "DISTILL_SIMCC", "DISTILL_SCORE",
-                                                                                          "WORST_CORNER", "DOC_CROPS", "BORDER_CROPS", "GRAY", "STEM_NOISE", "VAL_IN_TRAIN")},
+                                                                                          "WORST_CORNER", "DOC_CROPS", "BORDER_CROPS", "GRAY", "STEM_NOISE", "VAL_IN_TRAIN", "TEST_LIST", "ZOOM_EXTRA", "BLUR")},
            "SPLITS": "original", **env, "PATH": f"{tmp}:{os.environ['PATH']}", "ARGS_OUT": out}
     subprocess.run(["bash", os.path.join(HERE, "train_recipe.sh"), os.path.join(tmp, "ds"), os.path.join(tmp, "out"),
                     "name", *extra], env=env, check=True, capture_output=True)
@@ -306,7 +306,7 @@ def test_d5_loss_on_exported_path():
     which the int8 model does not contain.
     """
     def gap(env):
-        args = U.build_parser().parse_known_args(recipe_command(env))[0]       # the model options
+        args = F.build_fast_parser().parse_known_args(recipe_command(env))[0]  # the model options
         args.backbone_weights = "none"
         tf.keras.backend.clear_session()
         tf.keras.utils.set_random_seed(0)
@@ -991,7 +991,7 @@ def test_epoch_checkpoints():
         assert files == ["epoch_002.weights.h5", "epoch_003.weights.h5"], f"checkpoints/ of the run from 2 every 1 on 3 epochs: {files}"
         none = sorted(p.name for p in (without / "checkpoints").glob("*")) if (without / "checkpoints").exists() else []
         assert none == [], f"checkpoints/ of the run from beyond the last epoch: {none}"
-        model = F.build_model(U.build_parser().parse_args(argv[1:]))
+        model = F.build_model(F.build_fast_parser().parse_args(argv[1:]))
         for name in files:
             model.load_weights(str(with_ckpt / "checkpoints" / name))
         final, last = h5_arrays(with_ckpt / "final_model.weights.h5"), h5_arrays(with_ckpt / "checkpoints" / files[-1])

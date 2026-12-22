@@ -205,7 +205,7 @@ for name, (a, mixed) in recipes.items():
 # the "slim" training ran with the whole backbone).
 recipe = ["--hf_dataset", "x", "--backbone", "mobilenetv2", "--alpha", "0.35", "--backbone_weights", "none",
           "--img_size", "224", "--num_bins", "224", "--fpn_ch", "32", "--simcc_ch", "96"]
-sizes = {name: F.build_model(U.build_parser().parse_args(recipe + extra)).count_params()
+sizes = {name: F.build_model(F.build_fast_parser().parse_args(recipe + extra)).count_params()
          for name, extra in (("production", ["--use_gau", "--gau_hidden_dim", "64", "--fc_expansion_dim", "256"]), ("slim", ["--score_from", "c4"]), ("slim with a presence block", ["--score_from", "c4", "--score_ch", "96"]),
                              ("slim with two presence blocks", ["--score_from", "c4", "--score_ch", "96", "--score_depth", "2"]),
                              ("production avgmax", ["--use_gau", "--gau_hidden_dim", "64", "--fc_expansion_dim", "256", "--score_pool", "avgmax"]),

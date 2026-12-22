@@ -2,7 +2,7 @@
 --doc_crops P (train_recipe.sh: DOC_CROPS), training also on crops around the document. The model never saw a document
 at the scale a second pass on a crop of its own first prediction gives it. With probability P a training sample with a
 document is replaced, after the usual augmentation, by a square crop of the augmented image around its document: side = k
-times the larger side of the document's bounding box, k uniform in [1.4, 2.0]; centre = the centre of the box moved by up to
+times the larger side of the document's bounding box, k uniform in [1.05, 1.7]; centre = the centre of the box moved by up to
 10% of the side in x and in y, the crop shifted to stay inside the image (it then still holds the whole document); a document
 that is so large that the crop would be the whole image (k * larger side >= 1) leaves the sample as it is. A sample without a
 document is replaced with the same probability by a random square crop, side uniform in [0.35, 0.75] of the image, so that a
@@ -180,11 +180,11 @@ def test_geometry():
     Through FastLoop._prepare on 512 random samples (384 documents, 128 empty scenes, probability 0.5) with --augment_size 96
     (the crop of the 96 px image resized to 64) and without it (the crop of the 64 px image): the window of every cropped
     sample is read off the ramps of the output, and checks are made against that, not against the code: inside the image
-    (to 1e-3), square; a document: side / larger side of its box in [1.4, 2.0] (and the ratios cover that range), the
+    (to 1e-3), square; a document: side / larger side of its box in [1.05, 1.7] (and the ratios cover that range), the
     centre of the crop within 10% of the side of the centre of the box unless the crop touches a border (then it was
     shifted in), the document inside the crop; the labels equal (corner - corner 0 of the window) / side, in [0, 1], the same corner
     in the same place of the vector (the order convention holds: clockwise, first = argmin(x+y)); the larger side of the document's
-    box in the crop 1/k, between 0.5 and 0.714; a spot rendered on every corner is found within 0.5 px of the label (at 64 px; those that the border of the crop does not cut)
+    box in the crop 1/k, between 0.588 and 0.952; a spot rendered on every corner is found within 0.5 px of the label (at 64 px; those that the border of the crop does not cut)
     (so the labels point at the same content); an empty scene: the label stays 0, has_doc 0, side in [0.35, 0.75]; a sample
     that was not cropped is the output without the option, image and labels bit for bit.
     """
@@ -202,7 +202,7 @@ def test_geometry():
         lo, hi = box_of(coords[docs])
         m = (hi - lo).max(1)
         eligible = np.ones(len(coords), bool)
-        eligible[docs] = m * 1.4 < 1.0
+        eligible[docs] = m * 1.05 < 1.0
         n_taken_docs, n_taken_empty = int(changed[docs].sum()), int(changed[empty].sum())
         assert 0.3 * eligible[docs].sum() < n_taken_docs < 0.7 * eligible[docs].sum(), f"{label}: {n_taken_docs} of {int(docs.sum())} documents cropped at P = 0.5"
         assert 0.3 * 128 < n_taken_empty < 0.7 * 128, f"{label}: {n_taken_empty} of 128 empty scenes cropped"
@@ -219,14 +219,17 @@ def test_geometry():
         d_x0, d_y0, d_side = x0[docs][td], y0[docs][td], side[docs][td]
         d_lo, d_hi, d_m = lo[td], hi[td], m[td]
         k = d_side / d_m
-        assert k.min() > 1.4 - 3e-3 and k.max() < 2.0 + 3e-3 and k.min() < 1.47 and k.max() > 1.93, f"{label}: k from {k.min():.3f} to {k.max():.3f}"
-        assert abs(k.mean() - 1.7) < 0.05, f"{label}: mean k {k.mean():.3f} (uniform on [1.4, 2.0]: 1.7)"
+        assert k.min() > 1.05 - 3e-3 and k.max() < 1.7 + 3e-3 and k.min() < 1.12 and k.max() > 1.63, f"{label}: k from {k.min():.3f} to {k.max():.3f}"
+        assert abs(k.mean() - 1.375) < 0.05, f"{label}: mean k {k.mean():.3f} (uniform on [1.05, 1.7]: 1.375)"
         window_lo, window_hi = np.stack([d_x0, d_y0], 1), np.stack([d_x0 + d_side, d_y0 + d_side], 1)
         assert (d_lo >= window_lo - 2e-3).all() and (d_hi <= window_hi + 2e-3).all(), f"{label}: a corner of the document is outside its crop"
         shift = ((window_lo + window_hi) / 2 - (d_lo + d_hi) / 2) / d_side[:, None]
         free = (window_lo > 2e-3) & (window_hi < 1 - 2e-3)                                       # a border did not move it
         assert np.abs(shift[free]).max() < 0.1 + 5e-3 and np.abs(shift[free]).max() > 0.085, f"{label}: shift of the centre {np.abs(shift[free]).max():.3f} of the side (0.10)"
         assert np.abs(shift[free]).mean() > 0.03, f"{label}: the shift is not spread over the range"
+        margin = np.minimum(d_lo - window_lo, window_hi - d_hi)[free] / d_side[:, None].repeat(2, 1)[free]
+        want_margin = 0.1 * (d_side[:, None] - (d_hi - d_lo))[free] / d_side[:, None].repeat(2, 1)[free]      # 20% of half the room
+        assert (margin > want_margin - 3e-3).all(), f"{label}: the shift puts a document {margin.min():.4f} of the side from the border of its crop"
         want = ((coords[docs][td].reshape(-1, 4, 2) - window_lo[:, None, :]) / d_side[:, None, None]).reshape(-1, 8)
         out = got_coords[docs][td]
         assert np.abs(out - want).max() < 3e-3, f"{label}: labels differ from the transform of the window by {np.abs(out - want).max():.1e}"
@@ -234,7 +237,7 @@ def test_geometry():
         ok, _ = T.convention_and_margin(out.reshape(-1, 4, 2).astype(np.float64))
         assert ok.all(), f"{label}: {int((~ok).sum())} cropped documents out of the order convention"
         out_m = (box_of(out)[1] - box_of(out)[0]).max(1)
-        assert out_m.min() > 0.5 - 4e-3 and out_m.max() < 1 / 1.4 + 4e-3, f"{label}: document in the crop {out_m.min():.3f}..{out_m.max():.3f}, want 0.500..0.714"
+        assert out_m.min() > 1 / 1.7 - 4e-3 and out_m.max() < 1 / 1.05 + 4e-3, f"{label}: document in the crop {out_m.min():.3f}..{out_m.max():.3f}, want 0.588..0.952"
         centres, peak = spot_centres(got_images[docs][td], out, 64)
         spot_error = np.linalg.norm(centres - out.reshape(-1, 4, 2) * 64, axis=-1)
         sigma_out = SPOT_SIGMA * 64 / (d_side * source)                                       # px of the output
@@ -293,16 +296,16 @@ def test_against_pillow():
 
 def test_untouched():
     """
-    A document that fills the frame (larger side of the box 1, or any with k * side of 1 or more: over 0.714 for the largest k)
+    A document that fills the frame (larger side of the box 1, or any with k * side of 1 or more: over 0.588 for the largest k)
     is left as it is at probability 1, image and labels bit for bit, as is the sample with probability 0; a document of larger
-    side 0.6 is cropped only when k < 1 / 0.6 (the fraction of k in [1.4, 2.0] below that, 0.44, of the time at probability 1);
+    side 0.7 is cropped only when k < 1 / 0.7 (the fraction of k in [1.05, 1.7] below that, 0.58, of the time at probability 1);
     every empty scene is cropped at probability 1 and stays empty (labels 0, has_doc 0), the same scene twice with other draws is
     not the same crop.
     """
     rng = np.random.default_rng(8)
     full = np.tile(np.array([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], np.float32), (200, 1))
     nearly = np.tile(np.array([0.01, 0.02, 0.99, 0.02, 0.99, 0.97, 0.01, 0.97], np.float32), (200, 1))      # larger side 0.98
-    mid = np.tile(np.array(T.centred_square(0.36), np.float32), (1500, 1))                                   # larger side 0.6
+    mid = np.tile(np.array(T.centred_square(0.49), np.float32), (1500, 1))                                   # larger side 0.7
     empty = np.zeros((200, 8), np.float32)
     coords = np.concatenate([full, nearly, mid, empty])
     has_doc = np.concatenate([np.ones(len(full) + len(nearly) + len(mid)), np.zeros(len(empty))]).astype(np.float32)
@@ -313,13 +316,13 @@ def test_untouched():
     a, b, c = len(full), len(full) + len(nearly), len(full) + len(nearly) + len(mid)
     assert not changed[:b].any() and np.array_equal(got[1][:b], plain[1][:b]), f"a document that fills the frame was cropped ({int(changed[:b].sum())})"
     share = changed[b:c].mean()
-    assert abs(share - (1 / 0.6 - 1.4) / 0.6) < 0.04, f"larger side 0.6 cropped {share:.3f} of the time, want {(1 / 0.6 - 1.4) / 0.6:.3f}"
+    assert abs(share - (1 / 0.7 - 1.05) / 0.65) < 0.04, f"larger side 0.7 cropped {share:.3f} of the time, want {(1 / 0.7 - 1.05) / 0.65:.3f}"
     assert changed[c:].all() and (got[1][c:] == 0).all() and (got[2][c:] == 0).all(), "an empty scene was not cropped or got a label"
     again = prepare(args_for(1.0), images, coords, has_doc, seed=3)
     assert not np.array_equal(again[0][c:], got[0][c:]), "another seed gave the same crops of the empty scenes"
     off = prepare(args_for(0.0), images, coords, has_doc, seed=9)
     assert np.array_equal(off[0], plain[0]) and np.array_equal(off[1], plain[1]), "probability 0 depends on the seed"
-    return f"filling the frame (larger side 1 and 0.98): 0 of {b} cropped at P=1; larger side 0.6: {share:.3f} cropped (want 0.444); {len(empty)} empty scenes all cropped and still empty; P=0 untouched"
+    return f"filling the frame (larger side 1 and 0.98): 0 of {b} cropped at P=1; larger side 0.7: {share:.3f} cropped (want 0.582); {len(empty)} empty scenes all cropped and still empty; P=0 untouched"
 
 
 def test_probability():
@@ -433,7 +436,11 @@ def test_teacher():
     docs = cropped & (has_doc > 0.5)
     for view, size in ((student, 64), (big, D.SIZE)):
         centres, peak = spot_centres(view[docs], labels[docs], size)
-        error = np.linalg.norm(centres - labels[docs].reshape(-1, 4, 2) * size, axis=-1).max()
+        error = np.linalg.norm(centres - labels[docs].reshape(-1, 4, 2) * size, axis=-1)
+        sigma_out = SPOT_SIGMA * size / (ws[docs][:, 2] * D.SIZE)                                 # px of the view
+        clear = np.minimum(labels[docs], 1 - labels[docs]).reshape(-1, 4, 2).min(-1) * size >= 3.0 * sigma_out[:, None]      # not cut by the border of the crop
+        assert clear.mean() > 0.5, f"only {clear.mean():.0%} of the spots clear of the border"
+        error = error[clear].max()
         assert error < 0.8 and peak.min() > 0.15, f"spots in the {size} px view are {error:.2f} px from the labels"
     return f"teacher image 96 px: same window as the student's to {np.abs(ws[cropped] - wt[cropped]).max():.1e}, equal to Pillow's crop to {worst:.1e}, uncropped = the augmented image; spots at the labels in both views; the student's view unchanged by the teacher"
 

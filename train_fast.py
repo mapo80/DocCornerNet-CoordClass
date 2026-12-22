@@ -68,7 +68,10 @@ border along their sides; 30% of the time a second cut on the opposite border); 
 sample as it was; labels, mask target and the teacher's view follow; with --doc_crops, a cut that is accepted wins over the document
 crop (train_recipe.sh: BORDER_CROPS; test_border_crops.py). --gray P: with probability P the sample is turned to grayscale (Rec. 601
 luma in the three channels), the first step of the photometric augmentation, before the normalization and before brightness,
-contrast and saturation (train_recipe.sh: GRAY).
+contrast and saturation (train_recipe.sh: GRAY). --blur P: with probability P the sample, document or empty scene alike, is blurred: a
+Gaussian with a width of its own along x and along y (out of focus, half of the times with motion on one axis: blur_widths), the last
+step of the student's input, already reduced to --img_size and cropped; labels, mask target and the teacher's image do not change
+(train_recipe.sh: BLUR; test_blur.py).
 --stem_noise SIGMA: in training only, Gaussian noise of standard deviation SIGMA on the output of expanded_conv_depthwise_relu (model.StemNoiseReLU6,
 the first depthwise node of MobileNetV2, where the int8 conversion loses its accuracy); the layer is the same ReLU6 in inference mode and has no
 weight, so the EMA validation, the weights files and the exports are those of a model without it (train_recipe.sh: STEM_NOISE; test_stem_noise.py).
@@ -425,6 +428,51 @@ def usable_iou(pred_coords, gt_coords, scores, has_doc):
     return float(value.mean())
 
 
+TEST_EVERY = 5                     # --test_list: epochs between two measures (and the last epoch): those of the checkpoints
+WATCH_FALSE = (5, 8, 10)           # --test_list: Q is the mean over the presence thresholds that let at most this many empty scenes through
+
+
+def read_test_list(path, train_names, dataset_dir):
+    """
+    The file names of --test_list, {name: folder}: one per line, all rows of the folder `test` of the dataset (nothing else has test images), none
+    twice, none in the training list. ValueError otherwise.
+    """
+    if not Path(path).is_file():
+        raise ValueError(f"--test_list: no file {path}")
+    folder = str((Path(dataset_dir) / "test").resolve())
+    names = [line.strip() for line in Path(path).read_text().splitlines() if line.strip()]
+    found = {n for shard in sorted(Path(folder).glob("*.parquet")) for n in pq.read_table(shard, columns=["filename"])["filename"].to_pylist()}
+    twice = sorted(n for n, count in Counter(names).items() if count > 1)
+    for wrong, what in ((sorted(set(names) - found), f"are not rows of {folder_label(folder)}"), (twice, "are listed more than once"),
+                        (sorted(set(names) & set(train_names)), "are in --train_list too: the test would be a copy of the training")):
+        if wrong:
+            raise ValueError(f"--test_list: {len(wrong)} names of {path} {what}: {', '.join(wrong[:5])}")
+    if not names:
+        raise ValueError(f"--test_list: {path} is empty")
+    return dict.fromkeys(names, folder)
+
+
+def watch_metrics(pred_coords, gt_coords, scores, has_doc):
+    """
+    The numbers of the evaluation protocol that a training can follow, from the float model (the int8 export decodes with another temperature and
+    is measured apart: these numbers compare trainings with each other, not with the table of the exported files).
+    IoU of a document: 0 if the predicted corners are not a strictly convex clockwise quadrilateral, as the application refuses it. G: its mean
+    with no presence threshold; R95: the share at 0.95 or more. Q: the mean of the IoU, 0 for the documents the presence misses, over the
+    thresholds with at most 5, 8 and 10 false documents on the empty scenes; missed_at_5_false: the documents under the first of them.
+    """
+    scores, has_doc = np.asarray(scores, np.float64).reshape(-1), np.asarray(has_doc).reshape(-1) == 1
+    q = np.asarray(pred_coords, np.float64).reshape(-1, 4, 2)[has_doc]
+    gt = np.asarray(gt_coords, np.float64).reshape(-1, 8)[has_doc]
+    side = np.roll(q, -1, axis=1) - q
+    turn = side[..., 0] * np.roll(side, -1, axis=1)[..., 1] - side[..., 1] * np.roll(side, -1, axis=1)[..., 0]
+    iou = np.array([compute_polygon_iou(p.reshape(8), g) if ok else 0.0 for p, g, ok in zip(q, gt, (turn > 0).all(axis=1))])
+    documents, empty = scores[has_doc], np.sort(scores[~has_doc])[::-1]
+    thresholds = [empty[k] if k < len(empty) else -np.inf for k in WATCH_FALSE]
+    return {"G": float(iou.mean()), "Q": float(np.mean([np.where(documents > t, iou, 0.0).mean() for t in thresholds])),
+            "R95": float((iou >= 0.95).mean()), "missed_at_5_false": int((documents <= thresholds[0]).sum()),
+            "false_at_0.5": int((empty > 0.5).sum()), "missed_at_0.5": int((documents <= 0.5).sum())}
+
+
 SMALL_DOC_AREA, MEDIUM_DOC_AREA = 0.10, 0.20       # --small_doc_repeat: area bands, fraction of the frame
 # --small_doc_repeat: the folders of the dataset with real photos (val_synth is all synthetic), and the start of the
 # names of the synthetic images of the dataset (synthdoc_*, synthempty_* in train; synthdocval_* in val_synth).
@@ -471,7 +519,16 @@ def small_doc_repeats(coords, has_doc, real, k):
     return counts
 
 
-def make_dataset(images, coords, has_doc, batch_size, training, group=1, device=None, repeats=None):
+def zoom_pool(coords, has_doc, repeats=None):
+    """--zoom_extra: the training samples the zooms are drawn from: the documents whose box has its larger side under ZOOM_MAX_SIDE and the empty scenes,
+    each as many times as its --small_doc_repeat."""
+    corners = np.asarray(coords, np.float64).reshape(-1, 4, 2)
+    larger = (corners.max(axis=1) - corners.min(axis=1)).max(axis=1)
+    index = np.flatnonzero((np.asarray(has_doc).reshape(-1) == 0) | (larger < ZOOM_MAX_SIDE)).astype(np.int64)
+    return index if repeats is None else np.repeat(index, np.asarray(repeats)[index])
+
+
+def make_dataset(images, coords, has_doc, batch_size, training, group=1, device=None, repeats=None, zooms=None):
     """
     Batches of (indices, uint8 images, coords, has_doc), gathered from tensors held in host memory.
 
@@ -481,6 +538,8 @@ def make_dataset(images, coords, has_doc, batch_size, training, group=1, device=
     optimizer step delivered together with a leading dimension (`group` batches, fewer in the last one).
     With `repeats` (training only, --small_doc_repeat) sample i is repeat[i] times in the permutation: its copies
     are separate samples of the epoch, each augmented on its own, all with the index i (one hard-sample entry).
+    With `zooms` (training only, --zoom_extra: the pool of zoom_pool and how many per epoch) as many samples of the pool, drawn anew at each epoch,
+    are added with the index i + n: the step crops those around their document.
     Validation: in order, all samples, no leading dimension.
     With `device` (the GPU) the batches are copied there by a background thread, ahead of the step that
     uses them; otherwise the copy happens inside the step, which waits for it.
@@ -491,8 +550,10 @@ def make_dataset(images, coords, has_doc, batch_size, training, group=1, device=
 
     def take(idx):
         with tf.device("/CPU:0"):
-            return idx, tf.gather(images_t, idx), tf.gather(coords_t, idx), tf.gather(has_doc_t, idx)
+            row = idx % rows                                                    # --zoom_extra: i + n is the zoom of sample i
+            return idx, tf.gather(images_t, row), tf.gather(coords_t, row), tf.gather(has_doc_t, row)
 
+    rows = n
     if repeats is None:
         ds = tf.data.Dataset.range(n)
     else:
@@ -500,6 +561,11 @@ def make_dataset(images, coords, has_doc, batch_size, training, group=1, device=
         order = np.repeat(np.arange(n, dtype=np.int64), repeats)
         n = len(order)
         ds = tf.data.Dataset.from_tensor_slices(order)
+    if zooms is not None:
+        assert training, "zooms are for the training split only"
+        pool, added = zooms
+        drawn = tf.data.Dataset.from_tensor_slices(pool).shuffle(len(pool), reshuffle_each_iteration=True).repeat().take(added)
+        ds, n = ds.concatenate(drawn.map(lambda i: i + rows)), n + added
     if training:
         ds = ds.shuffle(n, reshuffle_each_iteration=True)
     ds = ds.batch(batch_size, drop_remainder=training)
@@ -546,8 +612,10 @@ def reduce_images(images, size):
     return tf.einsum("pw,bowc->bopc", columns, tf.einsum("oh,bhwc->bowc", rows, images))
 
 
-DOC_CROP_K = (1.4, 2.0)            # --doc_crops: side of the crop over the larger side of the document's box, uniform
+DOC_CROP_K = (1.05, 1.7)           # --doc_crops: side of the crop over the larger side of the document's box, uniform
 DOC_CROP_SHIFT = 0.10              # the centre of the crop off the centre of the box, up to this fraction of the side, in x and in y
+DOC_CROP_ROOM = 0.8                # and up to this share of the margin around the box: a tight crop never puts the document on its border
+ZOOM_MAX_SIDE = 0.9                # --zoom_extra: only documents whose box is under this fraction of the image (over it a crop is the full view)
 EMPTY_CROP_SIDE = (0.35, 0.75)     # --doc_crops, scene without a document: side of the crop, fraction of the image, uniform
 
 
@@ -557,7 +625,9 @@ def doc_crop_window(coords, has_doc, uniforms, probability):
     the graph. Returns x0, y0, side ([B], fractions of the image) and take ([B] bool: the sample is replaced by its crop).
     A document: side = k * the larger side of the bounding box of its corners, k uniform in DOC_CROP_K; the centre of the
     box moved by up to DOC_CROP_SHIFT of the side in x and in y; the crop moved into the image, and not past the document,
-    so it holds the whole document (k >= 1.4 leaves room for the shift of 0.1 of the side: the side never has to grow to hold it).
+    so it holds the whole document (k >= 1: the side never has to grow to hold it), and moved by no more than DOC_CROP_ROOM of the margin the crop leaves on each side,
+    so a corner is on the border of the crop only where the document is on that of the image.
+    The range covers the crop the app takes around the corners of the previous frame (1.15 to 1.5 times their box).
     No document: side uniform in EMPTY_CROP_SIDE, position uniform among those that fit. take: uniforms[:, 0] < probability, and
     not a document whose crop would be the whole image (side >= 1: the sample stays as it is) or a point (side 0: no scale).
     """
@@ -567,7 +637,8 @@ def doc_crop_window(coords, has_doc, uniforms, probability):
     document = has_doc > 0.5
     k = DOC_CROP_K[0] + uniforms[:, 1] * (DOC_CROP_K[1] - DOC_CROP_K[0])
     side_doc = k * larger
-    centre = (low + high) / 2.0 + (2.0 * uniforms[:, 2:4] - 1.0) * DOC_CROP_SHIFT * side_doc[:, None]
+    room = DOC_CROP_ROOM * (side_doc[:, None] - (high - low)) / 2.0                                  # what a tight crop leaves around the box
+    centre = (low + high) / 2.0 + (2.0 * uniforms[:, 2:4] - 1.0) * tf.minimum(DOC_CROP_SHIFT * side_doc[:, None], room)
     start_doc = tf.minimum(tf.maximum(centre - side_doc[:, None] / 2.0, tf.maximum(high - side_doc[:, None], 0.0)),
                            tf.minimum(low, 1.0 - side_doc[:, None]))
     side_empty = EMPTY_CROP_SIDE[0] + uniforms[:, 1] * (EMPTY_CROP_SIDE[1] - EMPTY_CROP_SIDE[0])
@@ -709,6 +780,46 @@ def gray_images(images01, uniforms, probability):
     return tf.where((uniforms < probability)[:, None, None, None], tf.tile(luma, [1, 1, 1, 3]), images01)
 
 
+BLUR_BASE = (0.4, 3.0)             # --blur: sigma of the Gaussian on both axes (out of focus), px of an input of BLUR_REFERENCE px, uniform
+BLUR_MOTION = (0.0, 5.0)           # motion along one axis, x or y at random: its sigma, px of the same input, uniform; composed with the base as two blurs are, in quadrature
+BLUR_MOTION_SHARE = 0.5            # share of the blurred samples that have motion
+BLUR_REFERENCE = 224               # at another --img_size the widths are scaled by img_size / BLUR_REFERENCE
+
+
+def blur_widths(uniforms, size):
+    """
+    --blur: sigma_x and sigma_y ([B], px of an input of `size` px) of each sample, from its five uniform draws ([B, 5]): 0 whether it is blurred (read by
+    blur_images), 1 the base (BLUR_BASE), 2 whether there is motion (< BLUR_MOTION_SHARE), 3 how much (BLUR_MOTION: on its axis the width is sqrt(base^2 + motion^2)), 4 its axis (< 0.5: x).
+    """
+    base = BLUR_BASE[0] + uniforms[:, 1] * (BLUR_BASE[1] - BLUR_BASE[0])
+    motion = BLUR_MOTION[0] + uniforms[:, 3] * (BLUR_MOTION[1] - BLUR_MOTION[0])
+    motion = tf.where(uniforms[:, 2] < BLUR_MOTION_SHARE, motion, 0.0)
+    along_x = uniforms[:, 4] < 0.5
+    scale = size / BLUR_REFERENCE
+    blurred = tf.sqrt(tf.square(base) + tf.square(motion))
+    return tf.where(along_x, blurred, base) * scale, tf.where(along_x, base, blurred) * scale
+
+
+def blur_matrix(sigma, n):
+    """[B, n, n]: per sample, row i holds the weights of the n input pixels in output pixel i, a Gaussian of sigma px ([B]) around i, normalized to
+    sum 1: near the border the weight that would fall outside goes to the pixels inside."""
+    at = tf.range(n, dtype=tf.float32)
+    weights = tf.exp(-0.5 * tf.square((at[None, None, :] - at[None, :, None]) / sigma[:, None, None]))
+    return weights / tf.reduce_sum(weights, axis=-1, keepdims=True)
+
+
+def blur_images(images, uniforms, probability):
+    """
+    --blur: [B, H, W, 3] images, the samples whose first uniform draw ([B, 5], blur_widths) is below `probability` blurred, the others as they are, bit for bit.
+    Two products with per-sample matrices, as crop_images: no shape depends on the data, so XLA compiles it. Linear with weights that sum to 1, so it
+    commutes with the ImageNet normalization (reduce_images): blurring the normalized image is normalizing the blurred one.
+    """
+    sigma_x, sigma_y = blur_widths(uniforms, images.shape[2])
+    rows, columns = blur_matrix(sigma_y, images.shape[1]), blur_matrix(sigma_x, images.shape[2])
+    blurred = tf.einsum("bpw,bowc->bopc", columns, tf.einsum("boh,bhwc->bowc", rows, images))
+    return tf.where((uniforms[:, 0] < probability)[:, None, None, None], blurred, images)
+
+
 def batch_metrics(coords_pred, coords_gt, has_doc, img_size):
     """
     Mean box IoU and mean corner error (px) over the samples with a document: Trainer._batch_metrics.
@@ -768,6 +879,9 @@ class FastLoop:
             self.backup = [tf.Variable(tf.convert_to_tensor(w), trainable=False) for w in model.trainable_weights]
             # EMA updates owed to the current weights and not yet written (see _ema_flush).
             self.ema_pending = tf.Variable(0.0, trainable=False)
+        self.n_train = n_train
+        if getattr(args, "zoom_extra", 0) > 0:
+            n_train = 2 * n_train       # the zoomed view of sample i has its own entry, i + n: it never hides the error of the full view
         if args.hard_mining:
             # Per training sample: smoothed max corner error (px), and whether it has been seen yet.
             self.hard_err = tf.Variable(tf.zeros([n_train]), trainable=False)
@@ -912,13 +1026,15 @@ class FastLoop:
             weight.assign(backup)
 
     # ---------------------------------------------------------------- steps
-    def _prepare(self, images_u8, coords, has_doc):
+    def _prepare(self, images_u8, coords, has_doc, zoom=None):
         """
-        The input of one batch: --gray, normalization, augmentation, mixup, --doc_crops, --border_crops. With --augment_size the images are S px and the
+        The input of one batch: --gray, normalization, augmentation, mixup, --doc_crops, --border_crops, --blur. With --augment_size the images are S px and the
         augmentation runs on them; the student's input is then their reduction to --img_size (reduce_images), and with
         --distill_from the augmented S-px image itself is returned as a fourth value, the teacher's input. With --doc_crops
         the samples taken are replaced, after the augmentation, by the crop (doc_crop_window) of the image the student's input comes
         from, resized to --img_size, and for the teacher to --augment_size; their labels are those of the crop.
+        With --zoom_extra `zoom` ([B] bool) are the added samples: always the crop of --doc_crops, never that of --border_crops; the others never.
+        --blur comes last, on the student's input alone, whatever has_doc says: labels and teacher's image are those of the sharp sample.
         """
         args = self.args
         before = args.augment and getattr(args, "fix_photometry", False)      # --fix_photometry
@@ -944,16 +1060,19 @@ class FastLoop:
         full = images
         crop = None
         doc_crops, border_crops = getattr(args, "doc_crops", 0), getattr(args, "border_crops", 0)
-        if doc_crops > 0 or border_crops > 0:
+        if zoom is not None:
+            doc_crops = tf.cast(zoom, tf.float32)
+        if zoom is not None or doc_crops > 0 or border_crops > 0:
             n = tf.shape(coords)[0]
             take, x0, y0, side, moved = tf.zeros([n], tf.bool), tf.zeros([n]), tf.zeros([n]), tf.ones([n]), coords
-            if doc_crops > 0:                                                  # --doc_crops
+            if zoom is not None or doc_crops > 0:                              # --zoom_extra, --doc_crops
                 x0, y0, side, take = doc_crop_window(coords, has_doc, tf.random.uniform([n, 4]), doc_crops)
                 moved = crop_coords(coords, has_doc, x0, y0, side, take)
             if border_crops > 0:                                               # --border_crops: an accepted cut wins over the document crop
                 bx0, by0, bside, btake, cut = border_crop_window(
                     coords, has_doc, tf.random.uniform([n, 8]), border_crops, args.img_size,
                     canonical=getattr(args, "fix_corner_order", False) or getattr(args, "fix_geometry", False))
+                btake = btake if zoom is None else btake & ~zoom
                 x0, y0, side = tf.where(btake, bx0, x0), tf.where(btake, by0, y0), tf.where(btake, bside, side)
                 moved = tf.where(btake[:, None], cut, moved)
                 take = take | btake
@@ -964,6 +1083,8 @@ class FastLoop:
             images = tf.where(take, crop_images(full, *crop, args.img_size), images)
             if getattr(args, "distill_from", None):                            # the teacher's view of the same crop, at its own size
                 full = tf.where(take, crop_images(full, *crop, full.shape[1]), full)
+        if getattr(args, "blur", 0) > 0:                                       # --blur: the last step; off, no draw and no operation
+            images = blur_images(images, tf.random.uniform([tf.shape(images)[0], 5]), args.blur)
         if getattr(args, "distill_from", None):
             return images, coords, has_doc, full
         return images, coords, has_doc
@@ -986,7 +1107,8 @@ class FastLoop:
         n_batches = idx.shape[0]
         if full is None:
             full = n_batches == self.accumulation
-        batches = [self._prepare(images_u8[j], coords[j], has_doc[j]) for j in range(n_batches)]
+        zoomed = getattr(self.args, "zoom_extra", 0) > 0
+        batches = [self._prepare(images_u8[j], coords[j], has_doc[j], **({"zoom": idx[j] >= self.n_train} if zoomed else {})) for j in range(n_batches)]
         parts = [tuple(part) for part in zip(*batches)]
         images, coords, has_doc = parts[:3]
         teacher = {"teacher_images": parts[3]} if len(parts) > 3 else {}
@@ -1053,7 +1175,7 @@ class FastLoop:
 
     def _val_step(self, images_u8, coords, has_doc):
         images = normalize(images_u8)
-        if getattr(self.args, "augment_size", 0):                         # validation images are cached at S px too
+        if images.shape[1] != self.args.img_size:                         # --augment_size: validation images are cached at S px too (--test_list: at the input size)
             images = reduce_images(images, self.args.img_size)
         coords_pred, score_logit, total, loss_simcc, loss_coord, loss_score = self.trainer.val_step(images, coords, has_doc)
         return coords_pred, tf.sigmoid(score_logit), tf.stack([total, loss_simcc, loss_coord, loss_score])
@@ -1094,8 +1216,8 @@ class FastLoop:
         index = next(i for i, w in enumerate(self.model.trainable_weights) if w.path == path)
         return live, float(self.ema[index].numpy().reshape(-1)[0])
 
-    def validate(self, dataset, steps, coords_np, has_doc_np, desc="  Val  "):
-        """Validation with the EMA weights when enabled. Returns (four mean losses, metrics dict)."""
+    def predict(self, dataset, steps, desc):
+        """The corners, presence scores and losses (four per batch) of a dataset, with the EMA weights when enabled."""
         if self.ema is not None:
             self.ema_apply()
         preds, scores, losses = [], [], []
@@ -1104,10 +1226,14 @@ class FastLoop:
             preds.append(pred), scores.append(score), losses.append(loss)
         if self.ema is not None:
             self.ema_restore()
+        return tf.concat(preds, 0).numpy(), tf.concat(scores, 0).numpy(), tf.stack(losses).numpy()
+
+    def validate(self, dataset, steps, coords_np, has_doc_np, desc="  Val  "):
+        """Validation with the EMA weights when enabled. Returns (four mean losses, metrics dict)."""
+        preds, scores, losses = self.predict(dataset, steps, desc)
         metrics = ValidationMetrics(img_size=self.args.img_size)
-        preds, scores = tf.concat(preds, 0).numpy(), tf.concat(scores, 0).numpy()
         metrics.update(preds, coords_np, scores, has_doc_np)
-        return tf.stack(losses).numpy().mean(axis=0).tolist(), {**metrics.compute(), "usable_iou": usable_iou(preds, coords_np, scores, has_doc_np)}
+        return losses.mean(axis=0).tolist(), {**metrics.compute(), "usable_iou": usable_iou(preds, coords_np, scores, has_doc_np)}
 
 
 # ============================================================================
@@ -1350,10 +1476,14 @@ def build_fast_parser():
     parser.add_argument("--doc_crops", type=float, default=0.0,
                         help="P (0 to 1; 0 = off): with probability P a training sample is replaced, after the augmentation, by a "
                              "square crop of its document: side k times the larger side of the document's box, k uniform in "
-                             "[1.4, 2.0], centre moved up to 10%% of the side, the crop kept in the image and holding the whole "
+                             "[1.05, 1.7], centre moved up to 10%% of the side, the crop kept in the image and holding the whole "
                              "document (a document that fills the frame is left as it is). A scene without a document: a random "
                              "square crop, side 0.35 to 0.75 of the image. Resized to the input (--augment_size: from the S-px "
                              "image; the teacher sees the same crop at S px); the labels follow")
+    parser.add_argument("--zoom_extra", type=float, default=0.0,
+                        help="P (0 to 1; 0 = off): P times the samples of an epoch are added to it as crops around their document, as those of --doc_crops, drawn anew at "
+                             f"each epoch among the documents whose box is under {ZOOM_MAX_SIDE} of the image (as often as their --small_doc_repeat) and the empty scenes; "
+                             "the full views all stay, and a zoomed view has its own entry of the hard samples")
     parser.add_argument("--border_crops", type=float, default=0.0,
                         help="P (0 to 1; 0 = off): with probability P a training sample with a document is replaced, after the augmentation, by a "
                              "square crop in which a border of the crop cuts the document: a side of the frame at random, the cut 10 to 45%% of the "
@@ -1367,6 +1497,15 @@ def build_fast_parser():
     parser.add_argument("--gray", type=float, default=0.0,
                         help="P (0 to 1; 0 = off): with probability P a training sample is turned to grayscale (Rec. 601 luma 0.299 R + 0.587 G + "
                              "0.114 B in the three channels), before the ImageNet normalization and before brightness, contrast and saturation")
+    parser.add_argument("--blur", type=float, default=0.0,
+                        help="P (0 to 1; 0 = off): with probability P a training sample, with a document or without, is blurred, the last step of the "
+                             "student's input (after the augmentation, the crops and the reduction to --img_size): a Gaussian of sigma uniform in "
+                             f"{BLUR_BASE[0]}-{BLUR_BASE[1]} px on both axes (out of focus), and half of the times one of {BLUR_MOTION[0]:g}-{BLUR_MOTION[1]:g} px along one axis "
+                             f"at random (motion), composed with the first; px of an input of {BLUR_REFERENCE}, scaled with --img_size. Labels, mask target and the teacher's image do not change")
+    parser.add_argument("--test_list", type=str, default=None,
+                        help="With --train_list and --val_list: a text file of names of the folder test of the dataset, measured with the averaged weights every "
+                             f"{TEST_EVERY} epochs and at the last (float, images resized as the application does): G, Q, R@95 in the log and in history.json. "
+                             "Only to watch: nothing of the training depends on it. A name of the training list is refused")
     parser.add_argument("--val_in_train", action="store_true",
                         help="With --train_list and --val_list: a name may be in both (the documents of validation are also trained on: the validation "
                              "numbers during training are then no check of the model, only a check that it runs). Without it a name in both lists is refused. "
@@ -1413,6 +1552,8 @@ def main():
         parser.error("--train_list and --val_list need --hf_dataset with a local dataset folder")
     if args.val_in_train and not args.train_list:
         parser.error("--val_in_train needs --train_list and --val_list: it allows a name in both")
+    if args.test_list and not args.train_list:
+        parser.error("--test_list needs --train_list and --val_list: it is checked against the training list")
     if args.extra_data and not args.train_list:
         parser.error("--extra_data needs --train_list and --val_list: it only adds rows that the lists can name")
     if args.extra_data and not Path(args.extra_data).is_dir():
@@ -1458,12 +1599,20 @@ def main():
         parser.error(f"--doc_crops {args.doc_crops}: a probability between 0 (off) and 1")
     if args.doc_crops > 0 and args.mixup_alpha > 0:
         parser.error("--doc_crops with --mixup_alpha: a mixed image has two documents, none to crop around")
+    if not 0.0 <= args.zoom_extra <= 1.0:
+        parser.error(f"--zoom_extra {args.zoom_extra}: a share of the samples between 0 (off) and 1")
+    if args.zoom_extra > 0:
+        for other in ("doc_crops", "mixup_alpha", "presence_mining"):
+            if getattr(args, other):
+                parser.error(f"--zoom_extra with --{other}: not made to go together")
     if not 0.0 <= args.border_crops <= 1.0:
         parser.error(f"--border_crops {args.border_crops}: a probability between 0 (off) and 1")
     if args.border_crops > 0 and args.mixup_alpha > 0:
         parser.error("--border_crops with --mixup_alpha: a mixed image has two documents, none to cut")
     if not 0.0 <= args.gray <= 1.0:
         parser.error(f"--gray {args.gray}: a probability between 0 (off) and 1")
+    if not 0.0 <= args.blur <= 1.0:
+        parser.error(f"--blur {args.blur}: a probability between 0 (off) and 1")
     if not 0.0 <= args.stem_noise <= 0.2:
         parser.error(f"--stem_noise {args.stem_noise}: 0 (off) or a standard deviation in (0, 0.2]")
     if args.stem_noise > 0 and args.backbone != "mobilenetv2":
@@ -1478,10 +1627,12 @@ def main():
                      f"(the warmup sets the LR of its epochs) to --epochs {args.epochs}")
     if args.data_root is not None and args.val_split == "validation":
         args.val_split = "val"
-    train_names = val_names = None
+    train_names = val_names = test_names = None
     if args.train_list:
         try:
             train_names, val_names = read_name_lists(args.train_list, args.val_list, args.hf_dataset, args.extra_data, args.val_in_train)
+            if args.test_list:
+                test_names = read_test_list(args.test_list, train_names, args.hf_dataset)
         except ValueError as exc:
             parser.error(str(exc))
 
@@ -1503,7 +1654,8 @@ def main():
            "data": {"dataset": dataset, "dataset_files_sha1": hashlib.sha1(_fingerprint(Path(dataset)).encode()).hexdigest(),
                     "lists": None if not args.train_list else {
                         role: {"path": str(Path(path).resolve()), "names": len(listed), "sha256": sha256(Path(path).read_bytes())}
-                        for role, path, listed in (("train", args.train_list, train_names), ("val", args.val_list, val_names))},
+                        for role, path, listed in (("train", args.train_list, train_names), ("val", args.val_list, val_names), ("test", args.test_list, test_names))
+                        if path},
                     "extra_data": None if not args.extra_data else {
                         "path": str(Path(args.extra_data).resolve()),
                         "folders": [p.name for p in extra_folders(args.extra_data)],
@@ -1530,9 +1682,15 @@ def main():
         run["data"]["splits"]["train"]["small_doc_repeat"] = {"samples_per_epoch": n_epoch, "rows_by_repeat": bands}
         print(f"--small_doc_repeat {args.small_doc_repeat}: rows by repeat {bands}, {n_epoch} samples per epoch "
               f"instead of {n_train} (+{n_epoch / n_train - 1:.1%})", flush=True)
+    zooms = None
+    if args.zoom_extra > 0:                                                           # --zoom_extra
+        zooms = (zoom_pool(train_coords, train_has_doc, repeats), round(args.zoom_extra * n_epoch))
+        run["data"]["splits"]["train"]["zoom_extra"] = {"added_per_epoch": zooms[1], "pool": len(zooms[0]), "pool_rows": len(set(zooms[0].tolist()))}
+        print(f"--zoom_extra {args.zoom_extra}: {zooms[1]} crops around the document added to the {n_epoch} samples of an epoch, drawn from {len(zooms[0])}", flush=True)
+        n_epoch += zooms[1]
     device = "/GPU:0" if platform == "cuda" else None
     train_ds = make_dataset(train_images, train_coords.astype(np.float32), train_has_doc.astype(np.float32),
-                            args.batch_size, training=True, group=loop_group(args), device=device, repeats=repeats)
+                            args.batch_size, training=True, group=loop_group(args), device=device, repeats=repeats, zooms=zooms)
     train_is_doc = train_has_doc != 0                                                # --presence_mining: the log
     del train_images, train_coords, train_has_doc
     gc.collect()
@@ -1545,6 +1703,15 @@ def main():
     val_coords, val_has_doc = val_coords.astype(np.float32), val_has_doc.astype(np.float32)
     val_ds = make_dataset(val_images, val_coords, val_has_doc, args.batch_size, training=False, device=device)
     del val_images
+    if test_names:                                                                    # --test_list: at the input size (small), not cached
+        test_images, test_coords, test_has_doc, loaded = load_hf_dataset_to_numpy(args.hf_dataset, (next(iter(test_names.values())),), args.img_size,
+                                                                                  args.num_workers, "app", test_names)
+        run["data"]["splits"]["test"] = {"from": f"list {args.test_list}", "rows": len(test_images), "documents": int(np.sum(test_has_doc)),
+                                         "names_sha256": names_digest(loaded)}
+        write_config(output_dir, config)
+        test_steps = -(-len(test_images) // args.batch_size)
+        test_ds = make_dataset(test_images, test_coords.astype(np.float32), test_has_doc.astype(np.float32), args.batch_size, training=False, device=device)
+        del test_images
     gc.collect()
     train_steps = n_epoch // args.batch_size
     val_steps = (n_val + args.batch_size - 1) // args.batch_size
@@ -1620,6 +1787,8 @@ def main():
         print(f"--stem_noise {args.stem_noise}: Gaussian noise of this standard deviation on the output of expanded_conv_depthwise_relu in training only", flush=True)
     if args.gray > 0:
         print(f"--gray {args.gray}: a training sample is turned to grayscale with this probability", flush=True)
+    if args.blur > 0:
+        print(f"--blur {args.blur}: a training sample, with a document or without, is blurred with this probability", flush=True)
     if args.augment_size:
         print(f"--augment_size {args.augment_size}: images cached and augmented at {args.augment_size} px, the student's input reduced "
               f"to {args.img_size} px (validation images too)", flush=True)
@@ -1668,6 +1837,12 @@ def main():
         print(f"           IoU={val_metrics['mean_iou']:.4f}  R@90={val_metrics['recall_90'] * 100:.1f}%  "
               f"R@95={val_metrics['recall_95'] * 100:.1f}%  R@99={val_metrics['recall_99'] * 100:.1f}%  "
               f"cls_acc={val_metrics['cls_accuracy'] * 100:.1f}%  cls_f1={val_metrics['cls_f1']:.3f}  usable_IoU={val_metrics['usable_iou']:.4f}", flush=True)
+        if test_names and ((epoch + 1) % TEST_EVERY == 0 or epoch + 1 == args.epochs):
+            preds, scores, _ = loop.predict(test_ds, test_steps, "  Test ")
+            watched = watch_metrics(preds, test_coords, scores, test_has_doc)
+            history.setdefault("test", []).append({"epoch": epoch + 1, **watched})
+            print(f"    Test:  G={watched['G']:.4f}  Q={watched['Q']:.4f}  R@95={watched['R95'] * 100:.1f}%  missed at 5 false={watched['missed_at_5_false']}  "
+                  f"at 0.5: {watched['missed_at_0.5']} missed, {watched['false_at_0.5']} false  (float; only to watch)", flush=True)
         presence = loop.presence_stats(train_is_doc) if args.presence_mining else None
         if args.hard_mining:
             n_hard, avg_err = loop.hard_stats()
