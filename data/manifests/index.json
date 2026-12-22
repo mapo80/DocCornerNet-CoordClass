@@ -222,6 +222,26 @@
    "manifest": "v2_1/variants/train_extra_empty.tsv",
    "manifest_sha256": "461eb8682488398624addce7c43adadbabd4654627526a0ae855dbc392d9c066"
   },
+  "v2_1/variants/train_holo_hardneg": {
+   "names_from": "splits/v2_1/variants/train_holo_hardneg.txt",
+   "names_sha256": "f80eea07b6f780a4425388a8d08b7a1bdeba2a7d4e4a7f25d12f95ee5b563925",
+   "resolve": "training",
+   "rows": 43602,
+   "folders": {
+    "extra/train_handsubst": 801,
+    "extra/train_hardneg": 815,
+    "extra/train_midvholo": 1251,
+    "extra/train_oldsynth": 1924,
+    "extra/train_smallsynth": 4439,
+    "extra/train_subst": 4783,
+    "extra/train_synth": 230,
+    "extra/val_synth": 8,
+    "train": 22627,
+    "val": 6724
+   },
+   "manifest": "v2_1/variants/train_holo_hardneg.tsv",
+   "manifest_sha256": "531c4b23f061ff7f29fb6382e6ac2788f56eee06feddf68fbd948710b376df20"
+  },
   "v2_1/variants/train_mask_midvhand": {
    "names_from": "splits/v2_1/variants/train_mask_midvhand.txt",
    "names_sha256": "008792dc86a743f21d605d01d5f2827688b23559c1f95b4a48098e3abc56ba66",
@@ -320,6 +340,26 @@
    },
    "manifest": "v2_1/variants/train_subst_oldsynth_tutti.tsv",
    "manifest_sha256": "4e6d503e82e1bfafb75390b537cde82d08363547de53507b3238bd2e089606c0"
+  },
+  "v2_1/variants/train_superfici": {
+   "names_from": "splits/v2_1/variants/train_superfici.txt",
+   "names_sha256": "2aad10eb4f0a32b19844f6e84ced8e6eab93f9a2d1e769034f295f9a9bf6c9e2",
+   "resolve": "training",
+   "rows": 44787,
+   "folders": {
+    "extra/train_handsubst": 801,
+    "extra/train_midvholo": 1251,
+    "extra/train_oldsynth": 1924,
+    "extra/train_smallsynth": 4439,
+    "extra/train_subst": 4783,
+    "extra/train_superfici": 2000,
+    "extra/train_synth": 230,
+    "extra/val_synth": 8,
+    "train": 22627,
+    "val": 6724
+   },
+   "manifest": "v2_1/variants/train_superfici.tsv",
+   "manifest_sha256": "605c80908a63781a7106ffcad1b77cd51c7b1e8a5944da6bfca498c7c8f5ba6c"
   }
  },
  "runs": {

@@ -1,0 +1,141 @@
+{
+ "seed": 20261221,
+ "test_rapido": {
+  "immagini": 1820,
+  "documenti": 1520,
+  "scene_vuote": 300,
+  "vuote_difficili": 117,
+  "vuote_false_alla_soglia_val": 39,
+  "strati": {
+   "H": [
+    336,
+    336
+   ],
+   "L_10-20_d0": [
+    30,
+    134
+   ],
+   "L_10-20_d1": [
+    56,
+    243
+   ],
+   "L_10-20_d2": [
+    101,
+    222
+   ],
+   "L_10-20_d3": [
+    74,
+    119
+   ],
+   "L_20-40_d0": [
+    88,
+    411
+   ],
+   "L_20-40_d1": [
+    91,
+    412
+   ],
+   "L_20-40_d2": [
+    152,
+    363
+   ],
+   "L_20-40_d3": [
+    76,
+    114
+   ],
+   "L_40+_d0": [
+    117,
+    555
+   ],
+   "L_40+_d1": [
+    99,
+    473
+   ],
+   "L_40+_d2": [
+    143,
+    339
+   ],
+   "L_40+_d3": [
+    41,
+    63
+   ],
+   "altri": [
+    116,
+    116
+   ]
+  },
+  "sorgenti_documenti": 48,
+  "gruppi": 1713
+ },
+ "test_rapido_vuote": {
+  "scene_vuote": 486
+ },
+ "test_clean": {
+  "documenti": 3900,
+  "scene_vuote": 786
+ },
+ "val_rapido": {
+  "immagini": 764,
+  "documenti": 412,
+  "scene_vuote": 352
+ },
+ "val": {
+  "documenti": 2415,
+  "scene_vuote": 352
+ },
+ "predizioni_per_le_vuote_difficili": [
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_holo_s0_bc2_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_holo_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_holo_s0_e70_bc2",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_holo_s0_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_kd_s0_bc2_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_kd_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_kd_s0_e70_bc2",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_kd_s0_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_kdang_s0_bc2_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_kdang_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_kdang_s0_e70_bc2",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_kdang_s0_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_sup2d_s0_bc2_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_sup2d_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_sup2d_s0_e70_bc2",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_sup2d_s0_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_worst_s0_bc2_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_worst_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_worst_s0_e70_bc2",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_completo_worst_s0_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_mnv4s050_stage_s0_bc2_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_mnv4s050_stage_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_mnv4s050_stage_s0_e70_bc2",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino9/valutazioni/slim_mnv4s050_stage_s0_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_a05_f48_c128_s0_bc2_tau05_t",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_a05_f48_c128_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_a05_f48_c128_s0_e70_bc2",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_a05_s0_bc2_tau05_t",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_a05_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_a05_s0_e70_bc2",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_bordo_n025_s0_bc2_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_bordo_n025_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_bordo_n025_s0_e70_bc2",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_bordo_n025_s0_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_bordo_n050_s0_bc2_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_bordo_n050_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_bordo_n050_s0_e70_bc2",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_bordo_n050_s0_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_bordo_s0_bc2_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_bordo_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_bordo_s0_e70_bc2",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_bordo_s0_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_completo_s0_bc2_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_completo_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_completo_s0_e70_bc2",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_completo_s0_t3_tau05",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_crit70_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_d2_crit70_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_in384_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_kd384_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_r384_s0_bc2_tau05_t",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_r384_s0_e70",
+  "/Volumes/T9/Projects/Personal/DocCornerNet/work/gradino8/valutazioni/slim_r384_s0_e70_bc2"
+ ]
+}

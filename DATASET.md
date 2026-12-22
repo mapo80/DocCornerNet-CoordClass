@@ -51,6 +51,8 @@ Insiemi (22) e impronte, al 21 dicembre 2026:
 | `v2_1/crit28/train` + `v2_1/crit28/val` | 39.137 + 2.759 | `14ee072c…`, `473ad6f1…` | `gradino7` (`mask_order_crit70`), `gradino8` |
 | `v2_1/crit28_valdocs/train` + `.../val` | 41.536 + 2.759 | `05526c2b…`, `473ad6f1…` | `gradino8/slim_completo_s0` (il modello dell'app), `gradino9` e seguenti |
 | `v2_1/variants/train_midvholo` (+ `crit28_valdocs/val`) | 42.787 | `48f78209…` | il gradino 10 (MIDV-Holo) |
+| `v2_1/variants/train_holo_hardneg` (+ `crit28_valdocs/val`) | 43.602 | (`data/manifests/index.json`) | il gradino 13 (negativi reali difficili) |
+| `v2_1/variants/train_superfici` (+ `crit28_valdocs/val`) | 44.787 | (`data/manifests/index.json`) | il gradino 18 (superfici vuote, con `BLUR`) |
 | `v2_1/test_clean`, `test_seen`, `control`, `control_synth` | 4.686, 1.966, 2.300, 7 | `58cca4f3…`, `240d2e6a…`, `3c63a377…`, `a50bb215…` | i set del banco |
 | `folders/train`, `folders/val` | 40.968, 8.645 | `326683c2…`, `704cab24…` | i run `v2_*_a40` del 10 dicembre (cartelle intere, senza liste) |
 | `folders/test`, `folders/test_reviewed`, `folders/val_synth` | 6.652, 535, 1.000 | `d98f618a…`, `6d612d19…`, `c4f1098e…` | i set `test` e `test_reviewed` del banco; `val_synth` per `check_v2_1.py` |
@@ -70,6 +72,8 @@ hanno gli stessi nomi (stessa impronta). La lista `variants/train_mask_midvhand.
 | `extra/train_midvholo` | `ftp://smartengines.com/midv-holo/images.tar`, ricostruita da `data/midvholo/rebuild.py` | **no** (si ricostruisce dalla fonte) | CC BY-SA 2.5 (Smart Engines; volti: Generated Photos) |
 | `extra/train_midvhand` | fotogrammi di video MIDV-2019, etichette SAM + LSD (gradino 6) | **no**: solo nella copia locale | da verificare quella di MIDV-2019 prima di pubblicare |
 | `extra/train_midvhand_empty`, `extra/train_targetsynth` | gradino 6 | **no**: solo nella copia locale | nessuna lista del registro le legge |
+| `extra/train_hardneg` | Open Images V7 (validation e test di Open Images), foto Flickr scaricate da S3 o miniature Flickr (gradino 13, `work/gradino13/hardneg`) | **no**: solo nella copia locale | CC BY 2.0 (autore e URL di ogni foto in `provenance.jsonl`: l'attribuzione va citata se si pubblica) |
+| `extra/train_superfici` | 2.000 superfici vuote ritagliate dagli sfondi delle foto di `train_midvholo.txt`, tutte in cartelle pubblicate (gradino 18) | **no**: si rifà con `data/superfici/build.py` | quelle delle foto di origine (`provenance.jsonl`: foto e finestra) |
 
 Il commit fissato è `main` del 14 dicembre 2026: dal tag `v2` (10 dicembre) a quel commit i file di dati del repository Hugging Face
 sono stati solo aggiunti, mai cambiati né tolti (controllato commit per commit), quindi ogni run del registro ha scaricato le

@@ -68,6 +68,8 @@ SETS = {
     "v2_1/variants/train_extra_empty": ("splits/v2_1/variants/train_extra_empty.txt", "training"),
     "v2_1/variants/train_mask_midvhand": ("splits/v2_1/variants/train_mask_midvhand.txt", "training"),
     "v2_1/variants/train_midvholo": ("splits/v2_1/variants/train_midvholo.txt", "training"),
+    "v2_1/variants/train_holo_hardneg": ("splits/v2_1/variants/train_holo_hardneg.txt", "training"),
+    "v2_1/variants/train_superfici": ("splits/v2_1/variants/train_superfici.txt", "training"),
     # the sets of the bench (tools/model-eval/evaluate_run.py of the application repository)
     "v2_1/test_clean": ("splits/v2_1/test_clean.txt", ("test",)),
     "v2_1/test_seen": ("splits/v2_1/test_seen.txt", ("test",)),

@@ -40,7 +40,8 @@ with 1 and names the offending files if any check fails.
     scene_photo / document_photo, and is neither in the halo of the control, nor in excluded.tsv, nor in a group
     with a member in val.txt, control.txt or test_clean.txt. An added image whose provenance names an
     external_source (a new real photo, e.g. a frame of a public video, not derived from train.txt) has no scene and
-    no donor: it has a video and a document_id, and its specimen (document_id: the same physical document in every
+    no donor: it has a video and a document_id (an empty scene, with no document: the id of its photo at the source,
+    source_id, instead), and its specimen (document_id: the same physical document in every
     video of it) is not in the excluded_documents.txt of its folder (document_id, reason: the specimens with a frame
     in the other lists; the folder must have one); like every name of the list, it has no bytes of an image of the
     other lists.
@@ -334,9 +335,12 @@ def main():
         new = sorted(added & variant_rows & set(vprov))
         # new real photos of an external source: no scene, no donor; their video and specimen, the specimen not excluded
         external = [n for n in new if vprov[n].get("external_source")]
-        no_video = [n for n in external if not vprov[n].get("video") or vprov[n].get("document_id") is None]
+        # an empty scene (a photo with no document, e.g. a hard negative of a public collection) names its photo at the
+        # source (source_id) instead: it has no video and no specimen
+        no_video = [n for n in external if (not vprov[n].get("video") or vprov[n].get("document_id") is None)
+                    and not (neg[n] and vprov[n].get("source_id"))]
         if no_video:
-            problem(f"{v}: added external-source images without video or document_id", no_video)
+            problem(f"{v}: added external-source images without video or document_id (an empty scene: without source_id)", no_video)
         banned = [f"{n} <- {vprov[n]['video']} (specimen {vprov[n]['document_id']})" for n in external
                   if str(vprov[n].get("document_id")) in excluded_documents.get(vfolder[n], set())]
         if banned:

@@ -36,6 +36,8 @@
   "extra/train_midvholo": {"from": "midvholo", "note": "1,251 frames of MIDV-Holo (2026-12-21), not on Hugging Face"},
   "extra/train_midvhand": {"from": "local", "note": "512 frames of MIDV-2019 videos with a hand, labels by SAM + LSD (gradino 6, 2026-12-13; work/gradino6/midv_mano); only in DocCornerDataset_v2_1_extra of the author"},
   "extra/train_midvhand_empty": {"from": "local", "note": "182 empty scenes of the same process (gradino 6); only in the local copy; no list of the registry reads it"},
-  "extra/train_targetsynth": {"from": "local", "note": "38 synthetic documents (gradino 6); only in the local copy; no list of the registry reads it"}
+  "extra/train_targetsynth": {"from": "local", "note": "38 synthetic documents (gradino 6); only in the local copy; no list of the registry reads it"},
+  "extra/train_hardneg": {"from": "local", "note": "815 real empty scenes (hard negatives) of Open Images V7, Flickr photos under CC BY 2.0 (gradino 13, 2026-12-21; work/gradino13/hardneg); only in the local copy; each photo has source_id, URLs, author and license in its provenance.jsonl"},
+  "extra/train_superfici": {"from": "local", "note": "2,000 plain surfaces with no document cut out of the background of the photos of train_midvholo.txt (gradino 18, 2026-12-22), built by data/superfici/build.py from folders that are published; only in the local copy; each has its photo and window in provenance.jsonl"}
  }
 }

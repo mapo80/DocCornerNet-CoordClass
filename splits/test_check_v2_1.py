@@ -160,9 +160,10 @@ def external_source(dataset, extra, splits, tmp, lists, real):
     one with the bytes of an image of val.txt, one without video and document_id, one without
     external_source with its document_photo but no scene_photo. Two runs of check_v2_1.py: the first alone (it must
     pass), the others (each must be named, for its own reason and no other). Returns the number of red tests."""
-    rows = pq.ParquetFile(sorted((extra / EMPTY_SOURCE).glob("*.parquet"))[0]).read_row_group(0).to_pylist()[:5]
+    rows = pq.ParquetFile(sorted((extra / EMPTY_SOURCE).glob("*.parquet"))[0]).read_row_group(0).to_pylist()[:7]
     kinds = ("external_allowed_document", "external_excluded_document", "external_bytes_of_val", "external_without_video",
-             "not_external_without_scene")
+             "not_external_without_scene", "external_empty_scene", "external_empty_scene_without_source_id")
+    accepted_kinds = ("external_allowed_document", "external_empty_scene")
     val_name = real["val"][0]
     val_bytes = None                       # a real image of val.txt: a row of the dataset's val or train folder
     for shard in sorted((dataset / "val").glob("*.parquet")) + sorted((dataset / "train").glob("*.parquet")):
@@ -190,7 +191,12 @@ def external_source(dataset, extra, splits, tmp, lists, real):
             p["external_source"] = "midv2019_videos"
         else:                                  # a derived image with its donor but no scene: refused for the scene only
             p["document_photo"] = real["train"][0]
-        if kind not in ("external_without_video", "not_external_without_scene"):
+        if kind.startswith("external_empty_scene"):  # the row made an empty scene (the rows copied are documents)
+            r["is_negative"] = True
+            r.update({c: None for c in CORNERS})
+        if kind == "external_empty_scene":     # an empty scene of a public collection: its photo id, no video, no specimen
+            p["source_id"] = "openimages:0001eeaf4aed83f9"
+        elif kind not in ("external_without_video", "not_external_without_scene", "external_empty_scene_without_source_id"):
             excluded = kind == "external_excluded_document"
             p.update({"video": "YY02", "document_id": 2} if excluded else {"video": "XX01", "document_id": 1})
         prov.append(p)
@@ -201,13 +207,14 @@ def external_source(dataset, extra, splits, tmp, lists, real):
     (folder / EXTERNAL_FOLDER / "excluded_documents.txt").write_text("document_id\treason\n2\tXX02 of it has frames in val.txt\n")
     (tmp / "external").mkdir()
     accepted, rejected = tmp / "external" / "train_external_accepted.txt", tmp / "external" / "train_external_rejected.txt"
-    accepted.write_text("\n".join(lists["train"] + [prov[0]["filename"]]) + "\n")
-    rejected.write_text("\n".join(lists["train"] + [p["filename"] for p in prov[1:]]) + "\n")
+    accepted.write_text("\n".join(lists["train"] + [p["filename"] for p in prov if p["test"] in accepted_kinds]) + "\n")
+    rejected.write_text("\n".join(lists["train"] + [p["filename"] for p in prov if p["test"] not in accepted_kinds]) + "\n")
     failed = 0
     code, out = check(dataset, folder, splits, [accepted])
-    ok = code == 0 and "all checks passed" in out and prov[0]["filename"] not in out
+    ok = code == 0 and "all checks passed" in out and not any(p["filename"] in out for p in prov if p["test"] in accepted_kinds)
     failed += not ok
-    print(f"{'GREEN' if ok else 'RED  '}  {kinds[0]}: an external photo of an allowed specimen, with no scene_photo, is accepted")
+    print(f"{'GREEN' if ok else 'RED  '}  {kinds[0]}, {kinds[5]}: an external photo of an allowed specimen, and an external empty "
+          "scene with its source_id, with no scene_photo, are accepted")
     if not ok:
         print("\n--- output of check_v2_1.py on the accepted external image\n" + out)
     code, out = check(dataset, folder, splits, [rejected])
@@ -218,8 +225,9 @@ def external_source(dataset, extra, splits, tmp, lists, real):
         kinds[2]: f"{v}: images with the bytes of an image of another list",
         kinds[3]: f"{v}: added external-source images without video or document_id",
         kinds[4]: f"{v}: added images without a scene_photo in provenance.jsonl",
+        kinds[6]: f"{v}: added external-source images without video or document_id",
     }
-    for p in prov[1:]:
+    for p in (p for p in prov if p["test"] not in accepted_kinds):
         reason = reasons[p["test"]]
         named = [line for line in lines if p["filename"] in line]
         ok = code == 1 and bool(named) and all(reason in line for line in named)

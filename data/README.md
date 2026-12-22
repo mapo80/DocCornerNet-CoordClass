@@ -11,4 +11,5 @@ dataset di un run, cosa è pubblicato e cosa no.
 | `manifest.py` | `write` (manifesti da una copia) e `check` (una copia contro i manifesti) |
 | `prepara_dataset.py` | prende ciò che manca dalla fonte, controlla, scrive `prepara_dataset.json` |
 | `midvholo/` | il lotto `extra/train_midvholo`: selezione (`holo_select.py`), costruzione (`render.py`, `relcheck.py`, `pack.py`, `verify_batch.py`), ricostruzione dalla fonte (`rebuild.py`), registro del lotto (`batch/`), indice di `images.tar` |
+| `superfici/` | il lotto `extra/train_superfici`: superfici vuote ritagliate dagli sfondi delle foto di train (`build.py`, ripetibile) e foto scartate a occhio (`scartate.txt`) |
 | `test_prepara_dataset.py` | le prove |
